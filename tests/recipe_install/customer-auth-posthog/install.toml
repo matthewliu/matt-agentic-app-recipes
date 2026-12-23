@@ -1,0 +1,25 @@
+hosts = ["expo"]
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/integration/test_composed_customer_posthog.py"
+run = ".venv/bin/python -m pytest -q tests/integration/test_composed_customer_posthog.py"
+
+[[verify]]
+guide = "pnpm install --no-frozen-lockfile"
+run = "pnpm install --no-frozen-lockfile"
+
+[[verify]]
+guide = "pnpm --filter client typecheck"
+run = "pnpm --filter client typecheck"
+
+[[verify]]
+guide = "pnpm --filter client test --runInBand"
+run = "pnpm --filter client test --runInBand"
+
+[[verify]]
+guide = "pnpm --filter client export:web"
+run = "pnpm --filter client export:web"
+
+[components]
+customer-auth = "48aecd82aae8bc5ee67b2426f348b7b05c34c660af51a4b77722ba7a089ef8a9"
+posthog = "378d67edb1f4b70e4f531777557106ea45faf3169b358d4056d0483a127f1c86"

@@ -1,0 +1,41 @@
+{
+  "identifier": "4C136E5A",
+  "nonRenewingSubscriptions": [],
+  "products": [],
+  "settings": {
+    "_failTransactionsEnabled": false,
+    "_locale": "en_US",
+    "_storefront": "USA"
+  },
+  "subscriptionGroups": [
+    {
+      "id": "8D19A4F2",
+      "localizations": [],
+      "name": "Pilot",
+      "subscriptions": [
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "4.99",
+          "familyShareable": false,
+          "groupNumber": 1,
+          "internalID": "B03ED258",
+          "introductoryOffer": null,
+          "localizations": [
+            {
+              "description": "Monthly access to Pilot Premium.",
+              "displayName": "Pilot Monthly",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "com.example.agenticmobile.pilot.monthly",
+          "recurringSubscriptionPeriod": "P1M",
+          "referenceName": "Pilot Monthly",
+          "subscriptionGroupID": "8D19A4F2",
+          "type": "RecurringSubscription"
+        }
+      ]
+    }
+  ],
+  "version": { "major": 3, "minor": 0 }
+}

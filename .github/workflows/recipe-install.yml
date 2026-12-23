@@ -1,0 +1,126 @@
+name: Recipe install
+
+# Installs recipes into fresh Bootstrap apps and runs the guide checks.
+# The fixtures are in tests/recipe_install/. The Bootstrap revision is pinned in
+# tests/recipe_install/bootstrap.toml and is read from the public mirror with no credential.
+#
+# Off by default. A maintainer turns on automatic runs with the repository variable
+# RECIPE_INSTALL_ENABLED = "true", or starts one run with workflow_dispatch.
+
+on:
+  pull_request:
+    paths:
+      - "recipes/**"
+      - "tests/recipe_install/**"
+      - ".github/workflows/recipe-install.yml"
+  push:
+    branches: [main]
+    paths:
+      - "recipes/**"
+      - "tests/recipe_install/**"
+      - ".github/workflows/recipe-install.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recipe-install-${{ github.ref }}
+  # Cancel superseded pull request runs only. Each main commit keeps its result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  install:
+    name: Install ${{ matrix.recipe }}
+    if: vars.RECIPE_INSTALL_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # RECIPE@HOST. HOST is the Bootstrap frontend (`hosts` in each install.toml).
+        recipe:
+          - ai-backend@expo
+          - customer-auth-posthog@expo
+          - customer-auth-stripe@expo
+          - customer-auth@expo
+          - expo-contact-picker@expo
+          - lifecycle-email@expo
+          - mobile-purchases@expo
+          - posthog@expo
+          - sentry-errors@expo
+          - stripe-checkout@expo
+          - transactional-email@expo
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: recipe_install
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Disposable service database. It holds no secret and accepts only runner connections.
+      RECIPE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/recipe_install
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Bootstrap revision
+        id: pin
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import re
+          import tomllib
+          pin = tomllib.load(open("tests/recipe_install/bootstrap.toml", "rb"))
+          if pin["repository"] != "matthewliu/matt-agentic-app-bootstrap":
+              raise SystemExit(f"bootstrap.toml names {pin['repository']!r}, not the public mirror.")
+          if not re.fullmatch(r"[0-9a-f]{40}", pin["sha"]):
+              raise SystemExit("bootstrap.toml sha must be a full 40-character commit ID.")
+          print(f"sha={pin['sha']}")
+          EOF
+
+      # Plain git over HTTPS, so no token reaches the public mirror.
+      - name: Fetch Bootstrap from the public mirror
+        env:
+          BOOTSTRAP_SHA: ${{ steps.pin.outputs.sha }}
+        run: |
+          git init -q _bootstrap
+          git -C _bootstrap fetch -q --depth 1 https://github.com/matthewliu/matt-agentic-app-bootstrap.git "$BOOTSTRAP_SHA"
+          git -C _bootstrap checkout -q --detach FETCH_HEAD
+          test "$(git -C _bootstrap rev-parse HEAD)" = "$BOOTSTRAP_SHA"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - name: Install the Bootstrap CLI
+        run: |
+          python -m venv _bootstrap/.venv
+          _bootstrap/.venv/bin/pip install -q -e _bootstrap
+
+      - name: Install ${{ matrix.recipe }} and run its checks
+        env:
+          RECIPE: ${{ matrix.recipe }}
+        run: >-
+          python tests/recipe_install/run_install.py "$RECIPE"
+          --bootstrap _bootstrap
+          --bootstrap-cli _bootstrap/.venv/bin/agentic-app-bootstrap
+          --work "$RUNNER_TEMP/recipe-install"
+          --database-url "$RECIPE_DATABASE_URL"

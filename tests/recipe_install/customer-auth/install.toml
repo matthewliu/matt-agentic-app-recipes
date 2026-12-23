@@ -1,0 +1,47 @@
+# Install fixture for recipes/customer-auth. MANUAL_STEPS.md lists the edits in host.patch.
+hosts = ["expo"]
+prerequisites = []
+setup = []
+migrations = true
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_recipe.py"
+run = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_recipe.py"
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_phone.py"
+run = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_phone.py"
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/"
+run = ".venv/bin/python -m pytest -q tests/"
+
+[[verify]]
+guide = ".venv/bin/ruff check app/auth/customer.py app/auth/customer_mobile.py app/services/customer_identity.py app/routes/customer_auth.py app/db/customer_models.py app/db/migrations/versions/recipe_customer*.py tests/integration/test_customer_auth_recipe.py tests/integration/test_customer_auth_phone.py"
+run = ".venv/bin/ruff check app/auth/customer.py app/auth/customer_mobile.py app/services/customer_identity.py app/routes/customer_auth.py app/db/customer_models.py app/db/migrations/versions/recipe_customer*.py tests/integration/test_customer_auth_recipe.py tests/integration/test_customer_auth_phone.py"
+
+[[verify]]
+guide = "pnpm install --no-frozen-lockfile"
+run = "pnpm install --no-frozen-lockfile"
+
+[[verify]]
+guide = "pnpm --filter client typecheck"
+run = "pnpm --filter client typecheck"
+
+[[verify]]
+guide = "pnpm --filter client test --runInBand"
+run = "pnpm --filter client test --runInBand"
+
+[[verify]]
+guide = "pnpm --filter client export:web"
+run = "pnpm --filter client export:web"
+
+[[verify]]
+guide = "/path/to/disposable-app/.venv/bin/python recipes/customer-auth/checks/postgres_check.py /path/to/disposable-app"
+run = "{app}/.venv/bin/python recipes/customer-auth/checks/postgres_check.py {app}"
+cwd = "catalog"
+gap = "The guide shows placeholder paths only. The check starts its own postgres:16-alpine container."
+
+[[not_run]]
+guide = "Phone and desktop browser check in both themes, with the synthetic runtime"
+reason = "The guide asks for a local-only startup that injects the synthetic runtime. CI does not write one."

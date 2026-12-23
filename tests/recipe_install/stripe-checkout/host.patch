@@ -1,0 +1,175 @@
+diff --git a/.env.example b/.env.example
+index a83b43a..07ee403 100644
+--- a/.env.example
++++ b/.env.example
+@@ -40,4 +40,9 @@ SESSION_SECRET=
+ # Empty is normal: keys from `recipe-base login` live in the database.
+ AGENT_CREDENTIALS=
+
++# Stripe Checkout (stripe-checkout recipe). Only for [checkout].mode = "stripe_sandbox".
++# Sandbox sk_test_ secret key and the dedicated endpoint whsec_ signing secret.
++STRIPE_SECRET_KEY=
++STRIPE_WEBHOOK_SECRET=
++
+
+diff --git a/app/db/migrations/env.py b/app/db/migrations/env.py
+index ef7acfa..cf10bf7 100644
+--- a/app/db/migrations/env.py
++++ b/app/db/migrations/env.py
+@@ -12,6 +12,7 @@ from app.config import settings
+
+ # Import all models so Alembic can detect them
+ from app.db.models import Base
++from app.db import checkout_models  # noqa: F401  (stripe-checkout recipe tables)
+
+ config = context.config
+
+diff --git a/app/main.py b/app/main.py
+index fac06c4..98371d7 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -15,12 +15,71 @@ from app.config import settings
+ from app.db.engine import engine
+ from app.request_logging import RequestLoggingMiddleware
+ from app.routes import analytics
+-from app.routes import auth, cli_login, cli_pages, health, llms_txt, me, mobile_auth
++from app.routes import (
++    auth,
++    checkout,
++    cli_login,
++    cli_pages,
++    health,
++    llms_txt,
++    me,
++    mobile_auth,
++)
++
++
++def init_checkout(app: FastAPI) -> None:
++    """Select the stripe-checkout adapter from [checkout].mode (recipe stripe-checkout)."""
++    import os
++    import secrets
++
++    from app.auth.middleware import base_url
++    from app.routes.checkout import checkout_settings
++    from app.services.checkout import CatalogItem, MockCheckout
++    from app.services.stripe_sandbox import StripeSandboxCheckout
++    from app.services.stripe_test_verifier import StripeTestVerifier
++
++    mode = checkout_settings.mode
++    if mode == "stripe_sandbox":
++        origin = base_url()
++        if origin is None:
++            raise ValueError("Configure the app origin before starting Checkout")
++        app.state.checkout_provider = StripeSandboxCheckout(
++            catalog={
++                "pilot_once": CatalogItem(
++                    checkout_settings.once_price_id, "payment", 101, "usd", "pilot_premium"
++                ),
++                "pilot_monthly": CatalogItem(
++                    checkout_settings.monthly_price_id, "subscription", 202, "usd", "pilot_premium"
++                ),
++            },
++            secret_key=os.environ["STRIPE_SECRET_KEY"],
++            webhook_secret=os.environ["STRIPE_WEBHOOK_SECRET"],
++            app_origin=origin,
++            success_url=origin + "/billing/success",
++            cancel_url=origin + "/billing/cancel",
++        )
++    elif mode in {"mock", "stripe_test"}:
++        signing_material = secrets.token_hex(32).encode("ascii")
++        app.state.checkout_mock = MockCheckout(
++            catalog={
++                "pilot_once": CatalogItem(
++                    "price_mock_once", "payment", 101, "usd", "pilot_premium"
++                ),
++                "pilot_monthly": CatalogItem(
++                    "price_mock_monthly", "subscription", 202, "usd", "pilot_premium"
++                ),
++            },
++            signing_secret=signing_material,
++            sdk_verifier=StripeTestVerifier(signing_material) if mode == "stripe_test" else None,
++        )
++    elif mode:
++        raise ValueError("Unknown checkout mode")
+
+
+ @asynccontextmanager
+ async def lifespan(app: FastAPI):
+     """Startup/shutdown lifecycle for the application."""
++    init_checkout(app)
+     if settings.auto_create_tables:
+         # Dev convenience: auto-create tables. Use Alembic for production migrations.
+         from app.db.models import Base
+@@ -80,6 +139,7 @@ app.include_router(me.router, prefix="/api")
+ # GET /llms.txt: off (404) until [llms_txt].llms_txt_public_url is set.
+ app.include_router(llms_txt.router)
+ app.include_router(analytics.router, prefix="/api")
++app.include_router(checkout.router, prefix="/api")
+ # GET /robots.txt and /sitemap.xml (app/web_client.py).
+ app.include_router(web_client.router)
+
+diff --git a/client/src/app/(app)/home.tsx b/client/src/app/(app)/home.tsx
+index 90fbead..c6114ac 100644
+--- a/client/src/app/(app)/home.tsx
++++ b/client/src/app/(app)/home.tsx
+@@ -12,6 +12,7 @@ import { APP_NAME } from "@/app-info";
+ import { Button } from "@/components/button";
+ import { Page } from "@/components/page";
+ import { Text } from "@/components/text";
++import { BillingLink } from "@/recipes/stripe-checkout/billing";
+ import { useSession } from "@/session";
+
+ const TITLE = `Home · ${APP_NAME}`;
+@@ -44,6 +45,10 @@ export default function Home() {
+         <Text variant="h1">You are signed in</Text>
+         {email ? <Text variant="muted">Signed in as {email}</Text> : null}
+       </View>
++
++      <View className="items-start">
++        <BillingLink />
++      </View>
+     </Page>
+   );
+ }
+diff --git a/config/app.toml b/config/app.toml
+index e158445..70bc129 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -9,3 +9,9 @@ app_base_url = "http://localhost:8000"
+
+ [llms_txt]
+ llms_txt_public_url = ""
++
++[checkout]
++# Empty disables billing routes. "mock", "stripe_test", or "stripe_sandbox".
++mode = ""
++once_price_id = ""
++monthly_price_id = ""
+diff --git a/config/render.toml b/config/render.toml
+index ccc8e65..26596a4 100644
+--- a/config/render.toml
++++ b/config/render.toml
+@@ -4,3 +4,9 @@ auto_create_tables = false
+ [auth]
+ app_base_url = ""
+ client_ip_header = "cf-connecting-ip"
++
++[checkout]
++# Empty disables billing routes. "mock", "stripe_test", or "stripe_sandbox".
++mode = ""
++once_price_id = ""
++monthly_price_id = ""
+diff --git a/pyproject.toml b/pyproject.toml
+index 198a6ef..c4c2bbd 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -25,6 +25,8 @@ dependencies = [
+     # CLI runtime deps (R13): per-app CLI ships with the app.
+     "typer>=0.12",
+     "rich>=13",
++    # stripe-checkout recipe: local webhook signature verification only.
++    "stripe==17.1.0",
+ ]
+
+ [project.scripts]

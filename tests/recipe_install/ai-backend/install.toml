@@ -1,0 +1,17 @@
+# Install fixture for recipes/ai-backend. MANUAL_STEPS.md lists the edits in host.patch.
+hosts = ["expo"]
+prerequisites = []
+setup = []
+migrations = false
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q --confcutdir=tests/recipe_ai tests/recipe_ai"
+run = ".venv/bin/python -m pytest -q --confcutdir=tests/recipe_ai tests/recipe_ai"
+
+[[verify]]
+guide = ".venv/bin/ruff check app/services/recipe_ai.py app/routes/recipe_ai.py tests/recipe_ai"
+run = ".venv/bin/ruff check app/services/recipe_ai.py app/routes/recipe_ai.py tests/recipe_ai"
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/integration/test_google_auth.py tests/integration/test_agent_keys.py"
+run = ".venv/bin/python -m pytest -q tests/integration/test_google_auth.py tests/integration/test_agent_keys.py"

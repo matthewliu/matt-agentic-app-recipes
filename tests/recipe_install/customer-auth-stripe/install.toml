@@ -1,0 +1,26 @@
+# A combined install. Each hash identifies the reviewed standalone host edits.
+hosts = ["expo"]
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/integration/test_composed_checkout.py tests/integration/test_customer_auth_recipe.py::test_optional_stripe_grants_survive_login_link"
+run = ".venv/bin/python -m pytest -q tests/integration/test_composed_checkout.py tests/integration/test_customer_auth_recipe.py::test_optional_stripe_grants_survive_login_link"
+
+[[verify]]
+guide = "pnpm install --no-frozen-lockfile"
+run = "pnpm install --no-frozen-lockfile"
+
+[[verify]]
+guide = "pnpm --filter client typecheck"
+run = "pnpm --filter client typecheck"
+
+[[verify]]
+guide = "pnpm --filter client test --runInBand"
+run = "pnpm --filter client test --runInBand"
+
+[[verify]]
+guide = "pnpm --filter client export:web"
+run = "pnpm --filter client export:web"
+
+[components]
+customer-auth = "48aecd82aae8bc5ee67b2426f348b7b05c34c660af51a4b77722ba7a089ef8a9"
+stripe-checkout = "9c73c391c8375dc9791594c0be0908a4648546705004b4a975f9f155c4f879a2"

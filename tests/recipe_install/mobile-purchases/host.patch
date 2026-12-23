@@ -1,0 +1,146 @@
+diff --git a/app/auth/mobile.py b/app/auth/mobile.py
+index 349cc20..7d2cc60 100644
+--- a/app/auth/mobile.py
++++ b/app/auth/mobile.py
+@@ -106,6 +106,11 @@ NATIVE_APP_OPERATIONS = frozenset(
+     {
+         "app.routes.me:get_me",
+         "app.routes.me:update_me",
++        # mobile-purchases StoreKit profile. Purchases are phone-only.
++        "app.routes.mobile_account:account",
++        "app.routes.storekit_purchases:status",
++        "app.routes.storekit_purchases:subscribe",
++        "app.routes.storekit_purchases:restore",
+     }
+ )
+
+diff --git a/app/db/migrations/env.py b/app/db/migrations/env.py
+index ef7acfa..6f37b10 100644
+--- a/app/db/migrations/env.py
++++ b/app/db/migrations/env.py
+@@ -12,6 +12,7 @@ from app.config import settings
+
+ # Import all models so Alembic can detect them
+ from app.db.models import Base
++import app.db.storekit_models  # noqa: F401  (mobile-purchases StoreKit profile)
+
+ config = context.config
+
+diff --git a/app/main.py b/app/main.py
+index fac06c4..fb77aa1 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -1,6 +1,7 @@
+ """recipe-base — Recipe readiness test app"""
+
+ from contextlib import asynccontextmanager
++from datetime import UTC, datetime
+
+
+ from fastapi import FastAPI
+@@ -12,10 +13,13 @@ from app import web_client
+ from app.analytics import delivery
+ from app.auth.middleware import session_middleware_kwargs
+ from app.config import settings
+-from app.db.engine import engine
++from app.db.engine import AsyncSessionLocal, engine
+ from app.request_logging import RequestLoggingMiddleware
+ from app.routes import analytics
+ from app.routes import auth, cli_login, cli_pages, health, llms_txt, me, mobile_auth
++from app.routes import mobile_account, storekit_purchases
++from app.services.storekit import DatabasePurchaseGateway, XcodeTransactionVerifier
++from app.services.storekit_config import storekit_settings
+
+
+ @asynccontextmanager
+@@ -80,6 +84,18 @@ app.include_router(me.router, prefix="/api")
+ # GET /llms.txt: off (404) until [llms_txt].llms_txt_public_url is set.
+ app.include_router(llms_txt.router)
+ app.include_router(analytics.router, prefix="/api")
++# mobile-purchases StoreKit profile: phone-only purchase routes. Each handler
++# is in NATIVE_APP_OPERATIONS (app/auth/mobile.py). Off (503) until [storekit] is set.
++app.state.storekit_purchases = storekit_purchases.PurchaseService(
++    DatabasePurchaseGateway(
++        AsyncSessionLocal, storekit_settings, XcodeTransactionVerifier(storekit_settings),
++    ),
++    authenticate=mobile_account.purchase_authenticator(AsyncSessionLocal),
++    account_for_owner=mobile_account.purchase_account_resolver(AsyncSessionLocal),
++    clock=lambda: datetime.now(UTC),
++)
++app.include_router(mobile_account.router)
++app.include_router(storekit_purchases.router)
+ # GET /robots.txt and /sitemap.xml (app/web_client.py).
+ app.include_router(web_client.router)
+
+diff --git a/client/app.json b/client/app.json
+index f5a1223..0828312 100644
+--- a/client/app.json
++++ b/client/app.json
+@@ -27,7 +27,8 @@
+     "plugins": [
+       ["expo-router", { "sitemap": false }],
+       "expo-secure-store",
+-      "expo-web-browser"
++      "expo-web-browser",
++      "./plugins/with-storekit.cjs"
+     ],
+     "experiments": {
+       "typedRoutes": true
+diff --git a/client/src/app/(app)/_layout.tsx b/client/src/app/(app)/_layout.tsx
+index 5532094..d1be7a7 100644
+--- a/client/src/app/(app)/_layout.tsx
++++ b/client/src/app/(app)/_layout.tsx
+@@ -14,13 +14,20 @@ import { APP_NAME } from "@/app-info";
+ import { Button } from "@/components/button";
+ import { Page } from "@/components/page";
+ import { Text } from "@/components/text";
++import { PurchasesProvider } from "@/purchases/PurchasesProvider";
+ import { useSession } from "@/session";
+
+ export default function SignedInLayout() {
+   const { status, refresh } = useSession();
+   const pathname = usePathname();
+
+-  if (status === "signed_in") return <Slot />;
++  if (status === "signed_in") {
++    return (
++      <PurchasesProvider>
++        <Slot />
++      </PurchasesProvider>
++    );
++  }
+
+   if (status === "loading") {
+     return (
+diff --git a/client/src/app/(app)/home.tsx b/client/src/app/(app)/home.tsx
+index 90fbead..a8483de 100644
+--- a/client/src/app/(app)/home.tsx
++++ b/client/src/app/(app)/home.tsx
+@@ -3,6 +3,7 @@
+  * with your own screens; docs/add-a-resource.md lists the steps.
+  */
+
++import { Link } from "expo-router";
+ import type { Metadata } from "expo-router/server";
+ import { useEffect } from "react";
+ import { View } from "react-native";
+@@ -35,9 +36,16 @@ export default function Home() {
+     <Page
+       title={TITLE}
+       headerEnd={
+-        <Button variant="ghost" onPress={() => void signOut()}>
+-          <Text>Sign out</Text>
+-        </Button>
++        <>
++          <Link href="/purchases" asChild>
++            <Button variant="ghost">
++              <Text>Purchases</Text>
++            </Button>
++          </Link>
++          <Button variant="ghost" onPress={() => void signOut()}>
++            <Text>Sign out</Text>
++          </Button>
++        </>
+       }
+     >
+       <View className="gap-xs">

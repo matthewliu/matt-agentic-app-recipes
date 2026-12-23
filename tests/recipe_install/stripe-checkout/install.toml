@@ -1,0 +1,43 @@
+# Install fixture for recipes/stripe-checkout. MANUAL_STEPS.md lists the edits in host.patch.
+hosts = ["expo"]
+prerequisites = []
+setup = []
+migrations = true
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/integration/test_checkout_recipe.py tests/integration/test_stripe_sandbox_recipe.py tests/integration/test_checkout_sqlite_migration.py"
+run = ".venv/bin/python -m pytest -q tests/integration/test_checkout_recipe.py tests/integration/test_stripe_sandbox_recipe.py tests/integration/test_checkout_sqlite_migration.py"
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/"
+run = ".venv/bin/python -m pytest -q tests/"
+
+[[verify]]
+guide = ".venv/bin/ruff check app/db/checkout_models.py app/db/migrations/versions/recipe_checkout*.py app/services/checkout.py app/services/stripe_sandbox.py app/services/stripe_test_verifier.py app/routes/checkout.py tests/integration/test_checkout_recipe.py tests/integration/test_stripe_sandbox_recipe.py"
+run = ".venv/bin/ruff check app/db/checkout_models.py app/db/migrations/versions/recipe_checkout*.py app/services/checkout.py app/services/stripe_sandbox.py app/services/stripe_test_verifier.py app/routes/checkout.py tests/integration/test_checkout_recipe.py tests/integration/test_stripe_sandbox_recipe.py"
+
+[[verify]]
+guide = "/path/to/app/.venv/bin/python recipes/stripe-checkout/checks/postgres_check.py --app-root /path/to/app"
+run = "{app}/.venv/bin/python recipes/stripe-checkout/checks/postgres_check.py --app-root {app}"
+cwd = "catalog"
+gap = "The guide shows placeholder paths only. The check starts its own postgres:16-alpine container."
+
+[[verify]]
+guide = "pnpm install --no-frozen-lockfile"
+run = "pnpm install --no-frozen-lockfile"
+
+[[verify]]
+guide = "pnpm --filter client typecheck"
+run = "pnpm --filter client typecheck"
+
+[[verify]]
+guide = "pnpm --filter client test --runInBand"
+run = "pnpm --filter client test --runInBand"
+
+[[verify]]
+guide = "pnpm --filter client export:web"
+run = "pnpm --filter client export:web"
+
+[[not_run]]
+guide = "Hosted Stripe sandbox and real webhook delivery"
+reason = "The install fixture uses test data and makes no request to the email or billing provider."

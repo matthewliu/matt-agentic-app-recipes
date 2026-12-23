@@ -1,0 +1,118 @@
+// Riso: a risograph zine with calm inks. Federal blue, riso orange, and sunflower on warm cream stock.
+// Dark mode prints the same inks on charcoal stock. Ported from the approved preview (round 3 reroll).
+import type { Tokens } from '@/components/ui/theme/types';
+
+export const tokens: Tokens = {
+  light: {
+    canvas: '#f3eee3',
+    surface: '#fbf8f1',
+    sunken: '#ebe5d7',
+    border: '#d8d0bf',
+    ink: '#1c2560',
+    ink2: '#2f3a78',
+    muted: '#4f5784',
+    // The preview orange #ff6c2f is 2.6:1 on cream, too light for links. This deeper riso orange passes as text,
+    // and the bright orange stays on the current rail item (navActive).
+    accent: '#c53a00',
+    onAccent: '#fbf8f1',
+    success: '#1d7a4c',
+    // Ochre, not orange: #c2410c matched the accent, so a DUE SOON stamp looked like the NEW ITEM button.
+    // 5.59:1 on the surface, 5.12:1 on the canvas; the cream label on a solid stamp is 5.59:1.
+    warning: '#8a5a00',
+    danger: '#c42b2b',
+    info: '#2f55c8',
+    focus: '#23307a',
+    signinBg: '#ffffff',
+    signinInk: '#1f1f1f',
+    signinBorder: '#747775',
+    borderStrong: '#5b6394',
+    accentHover: '#a83200',
+    // One orange: primary buttons print in the bright riso orange of the rail's current page, with dark type
+    // (6.49:1; hover 7.52:1). The fill is 2.44:1 on the cream, so the button keeps its border-accent edge.
+    // Links keep the deeper accent.
+    primary: '#ff6c2f',
+    onPrimary: '#1a1405',
+    primaryHover: '#ff8350',
+    accentSoft: '#ffe1d2',
+    onAccentSoft: '#8f3208',
+    highlight: '#23307a',
+    // Likes print in the orange ink; raspberry was a fourth hue outside the three-ink system. The deeper
+    // hover orange, because the accent is 4.20:1 on the sunken hover fill.
+    like: '#a83200',
+    nav: '#23307a',
+    onNav: '#e5e8f8',
+    navActive: '#ff6c2f',
+    onNavActive: '#1a1405',
+    chart1: '#c53a00',
+    chart2: '#23307a',
+    chart3: '#d99a00',
+    chart4: '#1d7a4c',
+    heroInk: '#1c2560',
+    onHero: '#f5f1e8',
+  },
+  dark: {
+    canvas: '#15161c',
+    surface: '#1d1f27',
+    sunken: '#101116',
+    // The preview's dark rule. #30333f was about 1.3:1 on the surface, so the 2 px ink rule faded out.
+    border: '#3b3f52',
+    ink: '#f5f1e8',
+    ink2: '#ddd6c8',
+    muted: '#aaa396',
+    accent: '#ff7a40',
+    onAccent: '#1a1405',
+    success: '#6fd6a0',
+    warning: '#ffc93c',
+    danger: '#ff8a7a',
+    info: '#a9c1ff',
+    focus: '#ffc93c',
+    signinBg: '#131314',
+    signinInk: '#e3e3e3',
+    signinBorder: '#8e918f',
+    borderStrong: '#6a7090',
+    accentHover: '#ff9564',
+    // The same orange as the accent in dark mode (7.08:1; hover 8.43:1).
+    primary: '#ff7a40',
+    onPrimary: '#1a1405',
+    primaryHover: '#ff9461',
+    accentSoft: '#3a2418',
+    onAccentSoft: '#ffc3a3',
+    highlight: '#ffc93c',
+    like: '#ff7a40',
+    nav: '#101116',
+    onNav: '#ddd6c8',
+    navActive: '#ff7a40',
+    onNavActive: '#1a1405',
+    chart1: '#ff7a40',
+    chart2: '#9aa6e6',
+    chart3: '#ffc93c',
+    chart4: '#6fd6a0',
+    heroInk: '#121633',
+    onHero: '#f5f1e8',
+  },
+  radius: { sm: 3, md: 4, lg: 6 },
+  space: { xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 },
+  font: { head: 'Archivo', body: 'Archivo', mono: 'kit-mono' },
+  motion: { fast: 120, base: 200, slow: 320 },
+  // Print is flat: cards and buttons carry no shadow (see skin.ts). Menus and toasts float on a soft ink shadow.
+  shadow: {
+    sm: '0px 1px 2px rgba(26, 20, 5, 0.08)',
+    md: '0px 14px 30px -14px rgba(26, 20, 5, 0.35)',
+  },
+  breakpoints: { md: 768, lg: 1024 },
+  // Bold print: 15 px body, big heading steps set solid like a poster, default spacing.
+  type: {
+    xs: { size: 12, leading: 17 },
+    sm: { size: 15, leading: 22 },
+    base: { size: 17, leading: 26 },
+    lg: { size: 20, leading: 26 },
+    xl: { size: 23, leading: 28 },
+    '2xl': { size: 28, leading: 30 },
+    '3xl': { size: 34, leading: 36 },
+    '4xl': { size: 40, leading: 40 },
+    '5xl': { size: 54, leading: 52 },
+    '6xl': { size: 66, leading: 62 },
+    '7xl': { size: 80, leading: 76 },
+  },
+  density: { space: 1, control: { md: 42, sm: 36 } },
+};

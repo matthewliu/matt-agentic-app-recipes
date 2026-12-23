@@ -1,0 +1,201 @@
+diff --git a/app/auth/mobile.py b/app/auth/mobile.py
+index 9185bd1..786f9ca 100644
+--- a/app/auth/mobile.py
++++ b/app/auth/mobile.py
+@@ -107,4 +107,7 @@ NATIVE_APP_OPERATIONS = frozenset(
+         "app.routes.me:get_me",
+         "app.routes.me:update_me",
++        "app.posthog_recipe:native_config",
++        "app.posthog_recipe:get_replay_consent",
++        "app.posthog_recipe:set_replay_consent",
+     }
+ )
+diff --git a/app/db/migrations/env.py b/app/db/migrations/env.py
+index d2e8e5f..a52a7cf 100644
+--- a/app/db/migrations/env.py
++++ b/app/db/migrations/env.py
+@@ -12,4 +12,5 @@ from app.config import settings
+
+ # Import all models so Alembic can detect them
++from app.db import posthog_models  # noqa: F401
+ from app.db.models import Base
+
+diff --git a/app/main.py b/app/main.py
+index fac06c4..bf3aba8 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -9,5 +9,5 @@ from starlette.middleware.sessions import SessionMiddleware
+
+
+-from app import web_client
++from app import posthog_recipe, web_client
+ from app.analytics import delivery
+ from app.auth.middleware import session_middleware_kwargs
+@@ -81,4 +81,7 @@ app.include_router(me.router, prefix="/api")
+ app.include_router(llms_txt.router)
+ app.include_router(analytics.router, prefix="/api")
++app.state.posthog_sender = posthog_recipe.make_sender
++app.state.posthog_prepare_event = posthog_recipe.prepare_event
++app.include_router(posthog_recipe.router, prefix="/api")
+ # GET /robots.txt and /sitemap.xml (app/web_client.py).
+ app.include_router(web_client.router)
+diff --git a/client/app.json b/client/app.json
+index f5a1223..d45d8c4 100644
+--- a/client/app.json
++++ b/client/app.json
+@@ -9,4 +9,7 @@
+     "ios": {
+       "supportsTablet": true,
++      "infoPlist": {
++        "com.posthog.posthog.CAPTURE_PUSH_NOTIFICATION_OPENED": false
++      },
+       "bundleIdentifier": "com.example.recipe-base"
+     },
+@@ -28,5 +31,6 @@
+       ["expo-router", { "sitemap": false }],
+       "expo-secure-store",
+-      "expo-web-browser"
++      "expo-web-browser",
++      "expo-localization"
+     ],
+     "experiments": {
+diff --git a/client/package.json b/client/package.json
+index 6255318..a4922ba 100644
+--- a/client/package.json
++++ b/client/package.json
+@@ -56,4 +56,5 @@
+   },
+   "dependencies": {
++    "@posthog/react-native-plugin": "3.1.0",
+     "@react-native-async-storage/async-storage": "2.2.0",
+     "@rn-primitives/label": "1.5.2",
+@@ -64,7 +65,11 @@
+     "clsx": "2.1.1",
+     "expo": "58.1.4",
++    "expo-application": "~58.1.2",
+     "expo-constants": "~58.0.16",
+     "expo-crypto": "~58.0.9",
++    "expo-device": "~58.0.5",
++    "expo-file-system": "~58.0.18",
+     "expo-linking": "~58.0.17",
++    "expo-localization": "~58.0.5",
+     "expo-router": "~58.1.1",
+     "expo-secure-store": "~58.0.4",
+@@ -73,4 +78,6 @@
+     "expo-web-browser": "~58.1.0",
+     "nativewind": "4.2.7",
++    "posthog-js": "1.467.3",
++    "posthog-react-native": "5.5.1",
+     "react": "19.3.0",
+     "react-dom": "19.3.0",
+diff --git a/client/src/analytics/page-view.web.ts b/client/src/analytics/page-view.web.ts
+index e7afbbf..5870c08 100644
+--- a/client/src/analytics/page-view.web.ts
++++ b/client/src/analytics/page-view.web.ts
+@@ -11,4 +11,5 @@
+
+ import { useEffect, useRef } from "react";
++import { trackPostHogPage } from "@/recipes/posthog/browser.web";
+
+ export type PageLabel = "/" | "/login" | "/home";
+@@ -30,4 +31,5 @@ function optedOut(): boolean {
+ export async function trackPageView(page: PageLabel): Promise<void> {
+   if (optedOut()) return;
++  if (await trackPostHogPage(page)) return;
+
+   configRequest ??= fetch("/api/analytics/config", { credentials: "omit", referrerPolicy: "no-referrer" })
+diff --git a/client/src/app/_layout.tsx b/client/src/app/_layout.tsx
+index 2134a4c..7bee6f3 100644
+--- a/client/src/app/_layout.tsx
++++ b/client/src/app/_layout.tsx
+@@ -10,4 +10,5 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
+ import { AppearanceProvider, useAppearance } from "@/design/appearance";
+ import { nativeThemeVars, navigationTheme } from "@/design/theme";
++import { NativePostHogBoundary } from "@/recipes/posthog/native-boundary";
+ import { SessionProvider } from "@/session";
+
+@@ -37,5 +38,7 @@ export default function RootLayout() {
+       <AppearanceProvider>
+         <SessionProvider>
+-          <ThemedApp />
++          <NativePostHogBoundary>
++            <ThemedApp />
++          </NativePostHogBoundary>
+         </SessionProvider>
+       </AppearanceProvider>
+diff --git a/client/src/app/index.tsx b/client/src/app/index.tsx
+index a547cc2..1f7a6ca 100644
+--- a/client/src/app/index.tsx
++++ b/client/src/app/index.tsx
+@@ -33,5 +33,5 @@ export default function Landing() {
+       <Text variant="h1">{APP_NAME}</Text>
+       <Text variant="muted">{APP_DESCRIPTION}</Text>
+-      <View className="flex-row flex-wrap gap-md">
++      <View nativeID="posthog-replay-safe" className="flex-row flex-wrap gap-md">
+         {/* Link outside: the web page gets a real <a href> that looks like a button. */}
+         <Link href="/home" asChild>
+diff --git a/client/src/session/provider.web.tsx b/client/src/session/provider.web.tsx
+index 1bd819b..8ddca28 100644
+--- a/client/src/session/provider.web.tsx
++++ b/client/src/session/provider.web.tsx
+@@ -12,4 +12,5 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import type { ReactNode } from "react";
+
++import { clearAnonymousId } from "@/recipes/posthog/browser.web";
+ import { SessionContext } from "./context";
+ import { DEFAULT_STREAM_ACCEPT, streamText } from "./stream";
+@@ -103,4 +104,5 @@ export function SessionProvider({ children }: { children: ReactNode }) {
+       });
+       if (response.status === 204) {
++        clearAnonymousId();
+         epochRef.current += 1;
+         setState({ status: "signed_out" });
+diff --git a/client/tests/analytics.test.web.ts b/client/tests/analytics.test.web.ts
+index cd34bdc..e7123ca 100644
+--- a/client/tests/analytics.test.web.ts
++++ b/client/tests/analytics.test.web.ts
+@@ -9,4 +9,8 @@
+ import { resetAnalyticsForTests, trackPageView, type PageLabel } from "@/analytics/page-view";
+
++jest.mock("@/recipes/posthog/browser.web", () => ({
++  trackPostHogPage: jest.fn(async () => false),
++}));
++
+ type Call = { url: string; init: RequestInit };
+ let calls: Call[];
+diff --git a/config/app.toml b/config/app.toml
+index e158445..bacb674 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -10,2 +10,9 @@ app_base_url = "http://localhost:8000"
+ [llms_txt]
+ llms_txt_public_url = ""
++
++[analytics]
++provider = "posthog"
++
++[posthog]
++project_token = ""
++native_replay_enabled = false
+diff --git a/tests/unit/test_analytics_config.py b/tests/unit/test_analytics_config.py
+index f1d42d5..e0bd7dd 100644
+--- a/tests/unit/test_analytics_config.py
++++ b/tests/unit/test_analytics_config.py
+@@ -2,4 +2,5 @@ import pytest
+ from fastapi.testclient import TestClient
+
++from app.analytics import policy
+ from app.config import settings
+ from app.main import app
+@@ -16,4 +17,5 @@ WEBSITE_ID = "11111111-1111-4111-8111-111111111111"
+ ])
+ def test_missing_or_invalid_umami_config_disables_analytics(monkeypatch, site, url):
++    monkeypatch.setattr(policy, "provider", "umami")
+     monkeypatch.setattr(settings, "umami_website_id", site)
+     monkeypatch.setattr(settings, "umami_send_url", url)
+@@ -26,4 +28,5 @@ def test_missing_or_invalid_umami_config_disables_analytics(monkeypatch, site, u
+
+ def test_analytics_config_exposes_only_website_and_collection_endpoint(monkeypatch):
++    monkeypatch.setattr(policy, "provider", "umami")
+     monkeypatch.setattr(settings, "umami_website_id", WEBSITE_ID)
+     monkeypatch.setattr(settings, "umami_send_url", "https://collector.example/api/send")

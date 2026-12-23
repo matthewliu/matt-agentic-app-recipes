@@ -1,0 +1,32 @@
+diff --git a/client/src/app/(app)/home.tsx b/client/src/app/(app)/home.tsx
+index 90fbead..89e6193 100644
+--- a/client/src/app/(app)/home.tsx
++++ b/client/src/app/(app)/home.tsx
+@@ -3,6 +3,7 @@
+  * with your own screens; docs/add-a-resource.md lists the steps.
+  */
+
++import { Link } from "expo-router";
+ import type { Metadata } from "expo-router/server";
+ import { useEffect } from "react";
+ import { View } from "react-native";
+@@ -35,9 +36,16 @@ export default function Home() {
+     <Page
+       title={TITLE}
+       headerEnd={
+-        <Button variant="ghost" onPress={() => void signOut()}>
+-          <Text>Sign out</Text>
+-        </Button>
++        <>
++          <Link href="/contacts" asChild>
++            <Button variant="ghost">
++              <Text>Contacts</Text>
++            </Button>
++          </Link>
++          <Button variant="ghost" onPress={() => void signOut()}>
++            <Text>Sign out</Text>
++          </Button>
++        </>
+       }
+     >
+       <View className="gap-xs">

@@ -1,0 +1,13 @@
+# Install fixture for recipes/transactional-email. MANUAL_STEPS.md lists the edits in host.patch.
+hosts = ["expo"]
+prerequisites = []
+setup = []
+migrations = false
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/unit/test_transactional_email.py"
+run = ".venv/bin/python -m pytest -q tests/unit/test_transactional_email.py"
+
+[[not_run]]
+guide = "A real send through Resend"
+reason = "No provider calls or keys in CI."

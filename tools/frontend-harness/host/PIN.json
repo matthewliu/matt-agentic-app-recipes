@@ -1,0 +1,18 @@
+{
+  "bootstrap_commit": "7896a1386cd28ec9002a516e0aa56485dba7446d",
+  "answers": {
+    "app_name": "recipe-host",
+    "app_description": "Recipe harness host",
+    "frontend_framework": "expo",
+    "auth_provider": "google",
+    "deploy_target": "render",
+    "file_config": "true"
+  },
+  "paths": [
+    "client",
+    "DESIGN.md",
+    "PRODUCT.md",
+    "app/routes/llms_txt.py"
+  ],
+  "copier": "copier 9.19.1"
+}

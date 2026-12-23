@@ -1,0 +1,445 @@
+diff --git a/app/config.py b/app/config.py
+index 7699cc9..80fdd15 100644
+--- a/app/config.py
++++ b/app/config.py
+@@ -1,8 +1,9 @@
+ """Application configuration and secrets."""
+
+-from typing import ClassVar
++from typing import ClassVar, Literal
+
+ from app.config_files import FileConfigSettings as FileConfigSettings, HostedSettings, is_hosted
++from app.services.lifecycle_email import LifecycleSettings
+
+
+ # Every settings class in this file reads only the process environment and this
+@@ -105,3 +106,29 @@ class AuthSettings(HostedSettings):
+
+
+ auth_settings = AuthSettings()
++
++
++class LifecycleConfig(FileConfigSettings, LifecycleSettings):
++    """Lifecycle email campaign policy in [lifecycle] (lifecycle-email recipe)."""
++
++    config_section: ClassVar[str] = "lifecycle"
++
++
++lifecycle_settings = LifecycleConfig()
++
++
++class LifecycleDeliveryConfig(FileConfigSettings):
++    """Host delivery policy for lifecycle email in [lifecycle_delivery].
++
++    `mode` "off" starts no sender. "fake" logs each mail and sends nothing; it is
++    refused on the host. `allowed_recipients` are the only addresses that may get
++    lifecycle mail. An empty list keeps sending off.
++    """
++
++    config_section: ClassVar[str] = "lifecycle_delivery"
++
++    mode: Literal["off", "fake"] = "off"
++    allowed_recipients: list[str] = []
++
++
++lifecycle_delivery_settings = LifecycleDeliveryConfig()
+diff --git a/app/db/migrations/env.py b/app/db/migrations/env.py
+index ef7acfa..55f88db 100644
+--- a/app/db/migrations/env.py
++++ b/app/db/migrations/env.py
+@@ -12,6 +12,7 @@ from app.config import settings
+
+ # Import all models so Alembic can detect them
+ from app.db.models import Base
++from app.db import lifecycle_models  # noqa: F401  (lifecycle-email recipe tables)
+
+ config = context.config
+
+diff --git a/app/main.py b/app/main.py
+index fac06c4..af94ca5 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -12,10 +12,13 @@ from app import web_client
+ from app.analytics import delivery
+ from app.auth.middleware import session_middleware_kwargs
+ from app.config import settings
+-from app.db.engine import engine
++from app.db.engine import AsyncSessionLocal, engine
+ from app.request_logging import RequestLoggingMiddleware
+ from app.routes import analytics
+ from app.routes import auth, cli_login, cli_pages, health, llms_txt, me, mobile_auth
++from app.routes.lifecycle import create_lifecycle_router
++from app.services.lifecycle_host import build_lifecycle_runtime, lifecycle_account
++from app.services.lifecycle_runner import LifecycleRunner
+
+
+ @asynccontextmanager
+@@ -27,8 +30,20 @@ async def lifespan(app: FastAPI):
+
+         async with engine.begin() as conn:
+             await conn.run_sync(Base.metadata.create_all)
++    # Lifecycle email: set the runtime also when sending is off, so unsubscribe
++    # links keep working. start() only schedules a task; startup does not wait.
++    runtime = build_lifecycle_runtime()
++    app.state.lifecycle_runtime = runtime
++    runner = (
++        LifecycleRunner(runtime, AsyncSessionLocal) if runtime is not None and runtime.sending
++        else None
++    )
++    if runner:
++        runner.start()
+     async with delivery(app):
+         yield
++    if runner:
++        await runner.stop()
+     # Shutdown: dispose the engine
+     await engine.dispose()
+
+@@ -80,6 +95,9 @@ app.include_router(me.router, prefix="/api")
+ # GET /llms.txt: off (404) until [llms_txt].llms_txt_public_url is set.
+ app.include_router(llms_txt.router)
+ app.include_router(analytics.router, prefix="/api")
++# Lifecycle email: opt-in, status, and unsubscribe. No operator summary yet:
++# the app has no operator role.
++app.include_router(create_lifecycle_router(account_id=lifecycle_account))
+ # GET /robots.txt and /sitemap.xml (app/web_client.py).
+ app.include_router(web_client.router)
+
+diff --git a/app/routes/auth.py b/app/routes/auth.py
+index 7a54c1f..9a51212 100644
+--- a/app/routes/auth.py
++++ b/app/routes/auth.py
+@@ -23,8 +23,12 @@ from fastapi.responses import RedirectResponse
+
+
+ from app import telemetry
++from sqlalchemy.ext.asyncio import AsyncSession
++
+ from app.auth import middleware as auth
+ from app.config import auth_settings
++from app.db.engine import get_db
++from app.services.lifecycle_host import record_google_signup, wake_lifecycle
+
+ GOOGLE_DISCOVERY_URL = "https://accounts.google.com/.well-known/openid-configuration"
+ # Google documents both forms of the ID token `iss` claim.
+@@ -134,7 +138,7 @@ async def login(request: Request, next: str | None = None, hop: str | None = Non
+
+
+ @router.get("/callback")
+-async def callback(request: Request):
++async def callback(request: Request, db: AsyncSession = Depends(get_db)):
+     auth.require_configured()
+     client_id = auth_settings.google_client_id
+     try:
+@@ -168,6 +172,12 @@ async def callback(request: Request):
+     if email not in auth.allowed_emails():
+         return _sign_in_failed(request, "not_allowed", 403)
+
++    # Lifecycle email: the first verified sign-in of an account is its signup.
++    # The committed row is the trigger. The wake-up only starts a tick early.
++    now = int(time.time())
++    if await record_google_signup(db, user_id=f"google:{sub}", email=email, now=now):
++        wake_lifecycle(request.app)
++
+     target = safe_next(request.session.get("next"))
+     user_id = f"google:{sub}"
+     # A new session for every sign-in. The Google tokens are dropped here.
+diff --git a/app/services/lifecycle_host.py b/app/services/lifecycle_host.py
+new file mode 100644
+index 0000000..e9c1abb
+--- /dev/null
++++ b/app/services/lifecycle_host.py
+@@ -0,0 +1,119 @@
++"""Host wiring for the lifecycle-email recipe in a Google sign-in Bootstrap app.
++
++- Signup source: `record`. The Google callback records the first verified
++  sign-in of an account as its signup (`record_google_signup`).
++- Account check: `lifecycle_account` accepts only a signed-in person (session
++  cookie). The session check also checks the CSRF token on writes. Agent keys
++  cannot give or withdraw consent for a person.
++- Delivery: `fake` logs each mail and sends nothing. No provider is installed.
++"""
++
++import logging
++import uuid
++
++from fastapi import Depends, FastAPI, HTTPException
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.auth.middleware import base_url, session_secret_ok, validate_token
++from app.config import auth_settings, lifecycle_delivery_settings, lifecycle_settings
++from app.config_files import is_hosted
++from app.services.lifecycle_email import LifecycleMessage, VerifiedSignup, mask_address
++from app.services.lifecycle_sequence import (
++    LifecycleRuntime,
++    SignupConflictError,
++    record_signup,
++    signup_for_account,
++)
++from app.services.lifecycle_unsubscribe import derive_key
++
++logger = logging.getLogger(__name__)
++
++# VerifiedSignup limits event and account IDs to 36 characters.
++_MAX_ACCOUNT_ID = 36
++
++
++class LoggingMailer:
++    """Fake sender for local work. It logs a masked line and sends nothing."""
++
++    identity = "fake-log\nlocal"
++
++    async def send(self, message: LifecycleMessage, *, delivery_id: str) -> str:
++        logger.info(
++            "Lifecycle fake send %s to %s: %s",
++            delivery_id,
++            mask_address(message.recipient),
++            message.subject,
++        )
++        return f"fake-{delivery_id}"
++
++
++def build_lifecycle_runtime() -> LifecycleRuntime | None:
++    """Build the runtime at startup, or None while sign-in is not configured.
++
++    The unsubscribe key comes from SESSION_SECRET. Without it, or without a
++    valid public origin, the lifecycle routes answer 503 `lifecycle_disabled`.
++    """
++    origin = base_url()
++    if origin is None or not session_secret_ok():
++        logger.warning("Lifecycle email is off: set APP_BASE_URL and SESSION_SECRET.")
++        return None
++    delivery = lifecycle_delivery_settings
++    sender = None
++    if lifecycle_settings.enabled and delivery.mode == "fake":
++        if is_hosted():
++            raise RuntimeError("[lifecycle_delivery] mode 'fake' is for local work only")
++        if delivery.allowed_recipients:
++            sender = LoggingMailer()
++        else:
++            logger.info("Lifecycle sending is off: [lifecycle_delivery] has no recipients.")
++    return LifecycleRuntime(
++        settings=lifecycle_settings,
++        origin=origin,
++        unsubscribe_key=derive_key(auth_settings.session_secret.encode()),
++        allowed_recipients=frozenset(delivery.allowed_recipients),
++        sender=sender,
++    )
++
++
++async def record_google_signup(
++    db: AsyncSession, *, user_id: str, email: str, now: int
++) -> bool:
++    """Record the first verified Google sign-in of an account as its signup.
++
++    Returns True when a new signup row was committed. A later sign-in of the
++    same account records nothing, so the address and reference stay fixed.
++    """
++    if len(user_id) > _MAX_ACCOUNT_ID:
++        logger.warning("Lifecycle signup skipped: the account ID is longer than 36 characters.")
++        return False
++    if await signup_for_account(db, user_id) is not None:
++        return False
++    signup = VerifiedSignup(
++        event_id=user_id,
++        account_id=user_id,
++        recipient_ref=str(uuid.uuid4()),
++        recipient_email=email,
++        verified_at=now,
++    )
++    try:
++        created = await record_signup(db, signup, now=now)
++        await db.commit()
++    except SignupConflictError:
++        # A parallel first sign-in of the same account recorded it first.
++        await db.rollback()
++        return False
++    return created
++
++
++def wake_lifecycle(app: FastAPI) -> None:
++    """Start a runner tick now. Only a wake-up: the signup row is the trigger."""
++    runtime = getattr(app.state, "lifecycle_runtime", None)
++    if isinstance(runtime, LifecycleRuntime):
++        runtime.wake()
++
++
++async def lifecycle_account(claims: dict = Depends(validate_token)) -> str:
++    """The signed-in person's account ID. Security boundary for consent routes."""
++    if claims.get("auth_method") != "session":
++        raise HTTPException(403, "people_only")
++    return claims["sub"]
+diff --git a/client/src/app/(app)/home.tsx b/client/src/app/(app)/home.tsx
+index 90fbead..bbd8de6 100644
+--- a/client/src/app/(app)/home.tsx
++++ b/client/src/app/(app)/home.tsx
+@@ -12,6 +12,7 @@ import { APP_NAME } from "@/app-info";
+ import { Button } from "@/components/button";
+ import { Page } from "@/components/page";
+ import { Text } from "@/components/text";
++import { EmailPreferencesLink } from "@/recipes/lifecycle-email/preferences";
+ import { useSession } from "@/session";
+
+ const TITLE = `Home · ${APP_NAME}`;
+@@ -44,6 +45,10 @@ export default function Home() {
+         <Text variant="h1">You are signed in</Text>
+         {email ? <Text variant="muted">Signed in as {email}</Text> : null}
+       </View>
++
++      <View className="items-start">
++        <EmailPreferencesLink />
++      </View>
+     </Page>
+   );
+ }
+diff --git a/config/app.toml b/config/app.toml
+index e158445..9aaae04 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -9,3 +9,32 @@ app_base_url = "http://localhost:8000"
+
+ [llms_txt]
+ llms_txt_public_url = ""
++
++# Lifecycle email recipe policy. No secret belongs here.
++[lifecycle]
++enabled = true
++campaign_id = "onboarding_v1"
++consent_window_seconds = 604800
++footer_text = "You get this email because you chose onboarding emails."
++
++[[lifecycle.steps]]
++key = "welcome"
++delay_seconds = 0
++subject = "Welcome"
++text = """Hello,
++
++Thanks for signing up."""
++
++[[lifecycle.steps]]
++key = "followup"
++delay_seconds = 86400
++subject = "Next steps"
++text = """Hello,
++
++Here is what to try next."""
++
++# Host policy for lifecycle delivery. "fake" logs each mail and sends nothing.
++# Sending stays off until allowed_recipients names at least one address.
++[lifecycle_delivery]
++mode = "fake"
++allowed_recipients = []
+diff --git a/config/render.toml b/config/render.toml
+index ccc8e65..0fe7a13 100644
+--- a/config/render.toml
++++ b/config/render.toml
+@@ -4,3 +4,11 @@ auto_create_tables = false
+ [auth]
+ app_base_url = ""
+ client_ip_header = "cf-connecting-ip"
++
++# Lifecycle email recipe. Off on the host until a real mail sender is installed.
++# Unsubscribe links and withdrawals still work while it is off.
++[lifecycle]
++enabled = false
++
++[lifecycle_delivery]
++mode = "off"
+diff --git a/tests/integration/test_lifecycle_host.py b/tests/integration/test_lifecycle_host.py
+new file mode 100644
+index 0000000..ee0d7c3
+--- /dev/null
++++ b/tests/integration/test_lifecycle_host.py
+@@ -0,0 +1,92 @@
++"""Host wiring of the lifecycle-email recipe: signup on Google sign-in, account check, runtime."""
++
++import pytest
++from fastapi import HTTPException
++from sqlalchemy import select
++
++from app.config import lifecycle_delivery_settings
++from app.db.lifecycle_models import LifecycleSignup
++from app.main import app
++from app.services import lifecycle_host
++from app.services.lifecycle_host import LoggingMailer, build_lifecycle_runtime
++from tests import google_fake
++from tests.conftest import TestSessionLocal
++from tests.google_fake import csrf_token, sign_in
++
++
++@pytest.fixture
++def lifecycle_runtime(configured, monkeypatch):
++    """The runtime that the lifespan builds. ASGITransport runs no lifespan."""
++    monkeypatch.setattr(
++        lifecycle_delivery_settings, "allowed_recipients", [google_fake.OWNER_EMAIL]
++    )
++    runtime = build_lifecycle_runtime()
++    monkeypatch.setattr(app.state, "lifecycle_runtime", runtime, raising=False)
++    return runtime
++
++
++async def _signups() -> list[LifecycleSignup]:
++    async with TestSessionLocal() as db:
++        return list(await db.scalars(select(LifecycleSignup)))
++
++
++async def test_first_sign_in_records_one_signup(google, google_client, lifecycle_runtime):
++    woken = []
++    lifecycle_runtime.wake = lambda: woken.append(True)
++
++    await sign_in(google_client, google)
++    await sign_in(google_client, google)
++
++    signups = await _signups()
++    assert [(s.event_id, s.account_id, s.recipient_email) for s in signups] == [
++        (google_fake.OWNER_ID, google_fake.OWNER_ID, google_fake.OWNER_EMAIL)
++    ]
++    assert woken == [True]
++
++
++async def test_signed_in_person_opts_in(google, google_client, lifecycle_runtime):
++    assert lifecycle_runtime.sending
++    await sign_in(google_client, google)
++    token = await csrf_token(google_client)
++
++    no_csrf = await google_client.post("/api/lifecycle/consent", json={"granted": True})
++    assert no_csrf.status_code == 403
++
++    opted_in = await google_client.post(
++        "/api/lifecycle/consent", json={"granted": True}, headers={"X-CSRF-Token": token}
++    )
++    assert opted_in.status_code == 200, opted_in.text
++    status = await google_client.get("/api/lifecycle/me")
++    assert status.status_code == 200
++
++
++async def test_agent_claims_cannot_use_consent_routes():
++    with pytest.raises(HTTPException) as caught:
++        await lifecycle_host.lifecycle_account({"sub": "google:1", "auth_method": "agent_key"})
++    assert caught.value.status_code == 403
++
++
++def test_runtime_is_off_without_session_secret(configured, monkeypatch):
++    monkeypatch.setattr(configured, "session_secret", "")
++    assert build_lifecycle_runtime() is None
++
++
++def test_runtime_does_not_send_without_recipients(configured, monkeypatch):
++    monkeypatch.setattr(lifecycle_delivery_settings, "allowed_recipients", [])
++    runtime = build_lifecycle_runtime()
++    assert runtime is not None and not runtime.sending
++
++
++def test_fake_delivery_is_refused_on_the_host(configured, monkeypatch):
++    monkeypatch.setattr(lifecycle_delivery_settings, "allowed_recipients", ["a@example.com"])
++    monkeypatch.setattr(lifecycle_host, "is_hosted", lambda: True)
++    with pytest.raises(RuntimeError):
++        build_lifecycle_runtime()
++
++
++async def test_fake_mailer_sends_nothing():
++    assert LoggingMailer.identity.strip()
++    message_id = await LoggingMailer().send(
++        lifecycle_host.LifecycleMessage("a@example.com", "Hi", "Text"), delivery_id="k1"
++    )
++    assert message_id == "fake-k1"

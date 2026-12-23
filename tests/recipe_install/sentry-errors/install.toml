@@ -1,0 +1,21 @@
+# Install fixture for recipes/sentry-errors. MANUAL_STEPS.md lists the edits in host.patch.
+hosts = ["expo"]
+prerequisites = []
+setup = []
+migrations = false
+
+[[verify]]
+guide = ".venv/bin/python -c \"from app.telemetry import current_actor_email, get_request_context; from app.request_logging import ResponseAbortedError\""
+run = ".venv/bin/python -c \"from app.telemetry import current_actor_email, get_request_context; from app.request_logging import ResponseAbortedError\""
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q --confcutdir=tests/unit tests/unit/test_error_reporting.py tests/unit/test_error_reporting_redaction.py tests/unit/test_error_reporting_capture.py"
+run = ".venv/bin/python -m pytest -q --confcutdir=tests/unit tests/unit/test_error_reporting.py tests/unit/test_error_reporting_redaction.py tests/unit/test_error_reporting_capture.py"
+
+[[verify]]
+guide = ".venv/bin/ruff check app/error_reporting.py app/error_reporting_redaction.py app/error_reporting_check.py tests/unit/error_reporting_support.py tests/unit/test_error_reporting.py tests/unit/test_error_reporting_redaction.py tests/unit/test_error_reporting_capture.py"
+run = ".venv/bin/ruff check app/error_reporting.py app/error_reporting_redaction.py app/error_reporting_check.py tests/unit/error_reporting_support.py tests/unit/test_error_reporting.py tests/unit/test_error_reporting_redaction.py tests/unit/test_error_reporting_capture.py"
+
+[[not_run]]
+guide = "python -m app.error_reporting_check in the deployed app's shell, and a failing route in Sentry"
+reason = "It needs a live Sentry project DSN. CI has no provider keys and sends nothing to Sentry."

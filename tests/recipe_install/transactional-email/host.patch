@@ -1,0 +1,104 @@
+diff --git a/.env.example b/.env.example
+index 2b4304b..8f87bff 100644
+--- a/.env.example
++++ b/.env.example
+@@ -40,4 +40,8 @@ SESSION_SECRET=
+ # Empty is normal: keys from `recipe-base login` live in the database.
+ AGENT_CREDENTIALS=
+
++# Transactional email. A Resend API key with permission to send email.
++# The sender address is in config/*.toml under [email].
++RESEND_API_KEY=
++
+
+diff --git a/app/config.py b/app/config.py
+index 1c75622..b8a1bb7 100644
+--- a/app/config.py
++++ b/app/config.py
+@@ -105,3 +105,14 @@ class AuthSettings(HostedSettings):
+
+
+ auth_settings = AuthSettings()
++
++
++class EmailSettings(FileConfigSettings):
++    """Transactional email sender in [email]. RESEND_API_KEY stays in the environment."""
++
++    config_section: ClassVar[str] = "email"
++
++    from_address: str = ""
++
++
++email_settings = EmailSettings()
+diff --git a/app/services/account_notices.py b/app/services/account_notices.py
+new file mode 100644
+index 0000000..f0ad292
+--- /dev/null
++++ b/app/services/account_notices.py
+@@ -0,0 +1,20 @@
++"""Example account notice from the transactional email recipe.
++
++Call it after the app commits the event that requires the notice.
++"""
++
++import httpx
++
++from app.config import email_settings
++from app.services.transactional_email import ResendSender, send_account_notice
++
++
++async def notify_account_update(recipient: str, event_id: str) -> str:
++    async with httpx.AsyncClient() as client:
++        sender = ResendSender.from_env(client, from_address=email_settings.from_address)
++        return await send_account_notice(
++            sender,
++            delivery_id=f"account-notice/{event_id}",
++            recipient=recipient,
++            notice_text="Your account settings changed.",
++        )
+diff --git a/config/app.toml b/config/app.toml
+index e158445..bb0c208 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -9,3 +9,6 @@ app_base_url = "http://localhost:8000"
+
+ [llms_txt]
+ llms_txt_public_url = ""
++
++[email]
++from_address = "Product <notices@example.com>"
+diff --git a/config/render.toml b/config/render.toml
+index ccc8e65..21acf22 100644
+--- a/config/render.toml
++++ b/config/render.toml
+@@ -4,3 +4,7 @@ auto_create_tables = false
+ [auth]
+ app_base_url = ""
+ client_ip_header = "cf-connecting-ip"
++
++[email]
++# Set an address on a verified Resend domain before you send email.
++from_address = ""
+diff --git a/render.yaml b/render.yaml
+index c11ccf8..2f6db27 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -15,7 +15,7 @@ services:
+     # No arguments: Render runs this as `/bin/sh -c <words>`, so only the
+     # first word would run. See app/db/migrate.py.
+     preDeployCommand: recipe-base-migrate
+-    # Database, Google sign-in, and telemetry settings. Render passes every
++    # Database, Google sign-in, telemetry, and runtime app secrets. Render passes every
+     # service env var to the Docker build, so CLI-only secrets must never be
+     # added here. The Dockerfile declares no build ARG for these values.
+     envVars:
+@@ -38,6 +38,9 @@ services:
+       # live in the database.
+       - key: AGENT_CREDENTIALS
+         sync: false
++      # Transactional email (Resend). Set it in the Render dashboard.
++      - key: RESEND_API_KEY
++        sync: false
+
+
+ databases:

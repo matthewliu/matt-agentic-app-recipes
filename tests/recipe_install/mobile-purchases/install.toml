@@ -1,0 +1,150 @@
+# Install fixture for recipes/mobile-purchases with its StoreKit profile (storekit/README.md).
+# MANUAL_STEPS.md lists the edits in host.patch.
+hosts = ["expo"]
+prerequisites = []
+setup = []
+# The StoreKit profile ships storekit_purchases.py on 002. The runner chains it to the host head.
+migrations = true
+
+# The base overlay (server library) installs first. The StoreKit profile then
+# adds its own files, as storekit/README.md says. It replaces no base file.
+
+[[copies]]
+from = "storekit/overlay/app/db/migrations/versions/storekit_purchases.py"
+to = "app/db/migrations/versions/storekit_purchases.py"
+
+[[copies]]
+from = "storekit/overlay/app/db/storekit_models.py"
+to = "app/db/storekit_models.py"
+
+[[copies]]
+from = "storekit/overlay/app/routes/mobile_account.py"
+to = "app/routes/mobile_account.py"
+
+[[copies]]
+from = "storekit/overlay/app/routes/storekit_purchases.py"
+to = "app/routes/storekit_purchases.py"
+
+[[copies]]
+from = "storekit/overlay/app/services/storekit_config.py"
+to = "app/services/storekit_config.py"
+
+[[copies]]
+from = "storekit/overlay/app/services/storekit.py"
+to = "app/services/storekit.py"
+
+[[copies]]
+from = "storekit/overlay/client/modules/storekit-purchases/expo-module.config.json"
+to = "client/modules/storekit-purchases/expo-module.config.json"
+
+[[copies]]
+from = "storekit/overlay/client/modules/storekit-purchases/index.ts"
+to = "client/modules/storekit-purchases/index.ts"
+
+[[copies]]
+from = "storekit/overlay/client/modules/storekit-purchases/ios/StoreKitPurchases.podspec"
+to = "client/modules/storekit-purchases/ios/StoreKitPurchases.podspec"
+
+[[copies]]
+from = "storekit/overlay/client/modules/storekit-purchases/ios/StoreKitPurchasesModule.swift"
+to = "client/modules/storekit-purchases/ios/StoreKitPurchasesModule.swift"
+
+[[copies]]
+from = "storekit/overlay/client/modules/storekit-purchases/package.json"
+to = "client/modules/storekit-purchases/package.json"
+
+[[copies]]
+from = "storekit/overlay/client/plugins/with-storekit.cjs"
+to = "client/plugins/with-storekit.cjs"
+
+[[copies]]
+from = "storekit/overlay/client/src/app/(app)/purchases.tsx"
+to = "client/src/app/(app)/purchases.tsx"
+
+[[copies]]
+from = "storekit/overlay/client/src/purchases/purchase-mock.ts"
+to = "client/src/purchases/purchase-mock.ts"
+
+[[copies]]
+from = "storekit/overlay/client/src/purchases/purchase-panel-state.ts"
+to = "client/src/purchases/purchase-panel-state.ts"
+
+[[copies]]
+from = "storekit/overlay/client/src/purchases/PurchasePanel.tsx"
+to = "client/src/purchases/PurchasePanel.tsx"
+
+[[copies]]
+from = "storekit/overlay/client/src/purchases/purchases.ts"
+to = "client/src/purchases/purchases.ts"
+
+[[copies]]
+from = "storekit/overlay/client/src/purchases/PurchasesProvider.tsx"
+to = "client/src/purchases/PurchasesProvider.tsx"
+
+[[copies]]
+from = "storekit/overlay/client/storekit/Products.storekit"
+to = "client/storekit/Products.storekit"
+
+[[copies]]
+from = "storekit/overlay/client/tests/purchase-panel.test.ts"
+to = "client/tests/purchase-panel.test.ts"
+
+[[copies]]
+from = "storekit/overlay/client/tests/purchases-screen.test.native.tsx"
+to = "client/tests/purchases-screen.test.native.tsx"
+
+[[copies]]
+from = "storekit/overlay/client/tests/purchases.test.ts"
+to = "client/tests/purchases.test.ts"
+
+[[copies]]
+from = "storekit/overlay/client/tests/storekit-plugin.test.node.ts"
+to = "client/tests/storekit-plugin.test.node.ts"
+
+[[copies]]
+from = "storekit/overlay/tests/integration/test_storekit_migration.py"
+to = "tests/integration/test_storekit_migration.py"
+
+[[copies]]
+from = "storekit/overlay/tests/integration/test_storekit_native.py"
+to = "tests/integration/test_storekit_native.py"
+
+[[copies]]
+from = "storekit/overlay/tests/unit/test_storekit.py"
+to = "tests/unit/test_storekit.py"
+
+[[verify]]
+guide = "pnpm install --no-frozen-lockfile"
+run = "pnpm install --no-frozen-lockfile"
+
+[[verify]]
+guide = ".venv/bin/python -m pytest --confcutdir=tests/unit -q tests/unit/test_mobile_purchases.py tests/unit/test_purchase_gateway.py"
+run = ".venv/bin/python -m pytest --confcutdir=tests/unit -q tests/unit/test_mobile_purchases.py tests/unit/test_purchase_gateway.py"
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/unit/test_storekit.py tests/integration/test_storekit_native.py tests/integration/test_storekit_migration.py"
+run = ".venv/bin/python -m pytest -q tests/unit/test_storekit.py tests/integration/test_storekit_native.py tests/integration/test_storekit_migration.py"
+
+[[verify]]
+guide = "pnpm --filter client typecheck"
+run = "pnpm --filter client typecheck"
+
+[[verify]]
+guide = "pnpm --filter client test --runInBand"
+run = "pnpm --filter client test --runInBand"
+
+[[verify]]
+guide = "pnpm --filter client export:web"
+run = "pnpm --filter client export:web"
+
+[[verify]]
+guide = "grep -rl \"Purchases are in the phone app\" client/dist/_expo/static/js/web"
+run = "grep -rl \"Purchases are in the phone app\" client/dist/_expo/static/js/web"
+
+[[not_run]]
+guide = "Xcode StoreKit test: pnpm --filter client ios, buy, restore, renew, refund"
+reason = "It needs a Mac with Xcode and a StoreKit configuration file selected in the scheme."
+
+[[not_run]]
+guide = "Base router mount with the synthetic gateway"
+reason = "The base router is a library for tests. The guide mounts the StoreKit routes only."

@@ -1,0 +1,39 @@
+# Install fixture for recipes/expo-contact-picker. MANUAL_STEPS.md lists the edits in host.patch.
+hosts = ["expo"]
+prerequisites = []
+setup = []
+migrations = false
+
+[[verify]]
+guide = "pnpm install --no-frozen-lockfile"
+run = "pnpm install --no-frozen-lockfile"
+
+[[verify]]
+guide = "pnpm --filter client typecheck"
+run = "pnpm --filter client typecheck"
+
+[[verify]]
+guide = "pnpm --filter client test --runInBand"
+run = "pnpm --filter client test --runInBand"
+
+[[verify]]
+guide = "pnpm --filter client export:web"
+run = "pnpm --filter client export:web"
+
+[[verify]]
+guide = "grep -rl \"Choose a contact method\" client/dist/_expo/static/js/web"
+run = "grep -rl \"Choose a contact method\" client/dist/_expo/static/js/web"
+
+[[verify]]
+guide = "bash recipes/expo-contact-picker/checks/verify.sh /path/to/app"
+run = "bash recipes/expo-contact-picker/checks/verify.sh {app}"
+cwd = "catalog"
+gap = "The guide shows a placeholder path only."
+
+[[not_run]]
+guide = "uv run --no-project --with pytest pytest -q tests; uvx ruff check recipes tests"
+reason = "Catalog checks. The Recipe CI workflow already runs them."
+
+[[not_run]]
+guide = "Mac and native acceptance steps (pod install, Swift build, pnpm --filter client ios), Android device checks"
+reason = "They need a Mac with Xcode or a device."

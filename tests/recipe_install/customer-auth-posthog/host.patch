@@ -1,0 +1,633 @@
+diff --git a/app/auth/middleware.py b/app/auth/middleware.py
+index 3a7ec05..b30ba7f 100644
+--- a/app/auth/middleware.py
++++ b/app/auth/middleware.py
+@@ -44,5 +44,5 @@ from sqlalchemy.ext.asyncio import AsyncSession
+
+ from app import telemetry
+-from app.auth import agent_keys, key_store, mobile
++from app.auth import agent_keys, customer, key_store, mobile
+ from app.config import auth_settings
+ from app.config_files import is_hosted
+@@ -378,4 +378,8 @@ async def validate_token(request: Request, db: AsyncSession = Depends(get_db)) -
+     The database session opens a connection only when a key is looked up.
+     """
++    if request.headers.get("authorization") is None and customer.has_session(request):
++        claims = await customer.validate_session(request, db)
++        telemetry.publish_authenticated_actor(claims["sub"], "web", subject_kind="customer")
++        return claims
+     require_configured()
+     authorization = request.headers.get("authorization")
+diff --git a/app/auth/mobile.py b/app/auth/mobile.py
+index 9185bd1..786f9ca 100644
+--- a/app/auth/mobile.py
++++ b/app/auth/mobile.py
+@@ -107,4 +107,7 @@ NATIVE_APP_OPERATIONS = frozenset(
+         "app.routes.me:get_me",
+         "app.routes.me:update_me",
++        "app.posthog_recipe:native_config",
++        "app.posthog_recipe:get_replay_consent",
++        "app.posthog_recipe:set_replay_consent",
+     }
+ )
+diff --git a/app/db/migrations/env.py b/app/db/migrations/env.py
+index d2e8e5f..8ecd7a9 100644
+--- a/app/db/migrations/env.py
++++ b/app/db/migrations/env.py
+@@ -12,4 +12,5 @@ from app.config import settings
+
+ # Import all models so Alembic can detect them
++from app.db import customer_models, posthog_models  # noqa: F401
+ from app.db.models import Base
+
+diff --git a/app/main.py b/app/main.py
+index fac06c4..7e0379d 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -9,6 +9,7 @@ from starlette.middleware.sessions import SessionMiddleware
+
+
+-from app import web_client
++from app import posthog_recipe, web_client
+ from app.analytics import delivery
++from app.auth import customer_mobile
+ from app.auth.middleware import session_middleware_kwargs
+ from app.config import settings
+@@ -16,5 +17,14 @@ from app.db.engine import engine
+ from app.request_logging import RequestLoggingMiddleware
+ from app.routes import analytics
+-from app.routes import auth, cli_login, cli_pages, health, llms_txt, me, mobile_auth
++from app.routes import (
++    auth,
++    cli_login,
++    cli_pages,
++    customer_auth,
++    health,
++    llms_txt,
++    me,
++    mobile_auth,
++)
+
+
+@@ -28,4 +38,11 @@ async def lifespan(app: FastAPI):
+         async with engine.begin() as conn:
+             await conn.run_sync(Base.metadata.create_all)
++    # customer-auth: this app has no code sender yet, so no runtime is built and
++    # every customer route returns 503 customer_auth_disabled. To enable it, set
++    # [customer_auth].mode to sandbox or public and build the runtime here with
++    # CustomerRuntime.from_config(sender=<host code sender>, success_path="/home").
++    app.state.customer_runtime = None
++    # customer-auth: let signed-in customers confirm phone app sign-in.
++    customer_mobile.register(app)
+     async with delivery(app):
+         yield
+@@ -70,4 +87,5 @@ app.add_middleware(RequestLoggingMiddleware)
+ app.include_router(health.router)
+ app.include_router(auth.router)
++app.include_router(customer_auth.router)
+ # The HTML pages come before the JSON routes, so /auth/cli/keys/{key_id}
+ # never takes /auth/cli/keys/manage.
+@@ -81,4 +99,7 @@ app.include_router(me.router, prefix="/api")
+ app.include_router(llms_txt.router)
+ app.include_router(analytics.router, prefix="/api")
++app.state.posthog_sender = posthog_recipe.make_sender
++app.state.posthog_prepare_event = posthog_recipe.prepare_event
++app.include_router(posthog_recipe.router, prefix="/api")
+ # GET /robots.txt and /sitemap.xml (app/web_client.py).
+ app.include_router(web_client.router)
+diff --git a/app/routes/auth.py b/app/routes/auth.py
+index 74068ec..e17f01b 100644
+--- a/app/routes/auth.py
++++ b/app/routes/auth.py
+@@ -21,9 +21,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
+
+ from fastapi.responses import RedirectResponse
++from sqlalchemy.ext.asyncio import AsyncSession
+
+
+ from app import telemetry
++from app.auth import customer
+ from app.auth import middleware as auth
+ from app.config import auth_settings
++from app.db.engine import get_db
++from app.routes import customer_auth
+
+ GOOGLE_DISCOVERY_URL = "https://accounts.google.com/.well-known/openid-configuration"
+@@ -192,5 +196,5 @@ async def current_session(request: Request, claims: dict = Depends(auth.validate
+     body = {"user_id": claims["sub"], "auth_method": claims["auth_method"],
+             "scopes": claims["scopes"]}
+-    if claims["auth_method"] == "session":
++    if claims["auth_method"] in {"session", "customer"}:
+         body["email"] = claims.get("email")
+         body["csrf_token"] = request.session.get(auth.SESSION_CSRF)
+@@ -204,5 +208,7 @@ async def current_session(request: Request, claims: dict = Depends(auth.validate
+
+ @router.post("/logout", status_code=204)
+-async def logout(request: Request):
++async def logout(request: Request, db: AsyncSession = Depends(get_db)):
++    if customer.has_session(request):
++        return await customer_auth.logout(request, db)
+     auth.require_configured()
+     if request.headers.get("authorization") is not None:
+diff --git a/app/routes/cli_login.py b/app/routes/cli_login.py
+index 3ca18e9..36a4c46 100644
+--- a/app/routes/cli_login.py
++++ b/app/routes/cli_login.py
+@@ -29,5 +29,5 @@ from pydantic import (
+ from sqlalchemy.ext.asyncio import AsyncSession
+
+-from app.auth import agent_keys
++from app.auth import agent_keys, customer
+ from app.auth import middleware as auth
+ from app.db.engine import get_db
+@@ -182,4 +182,5 @@ async def list_keys(claims: dict = Depends(auth.validate_token),
+                     db: AsyncSession = Depends(get_db)):
+     """The caller's keys, including AGENT_CREDENTIALS entries (read-only here)."""
++    customer.reject_session(claims)
+     return CliKeyList(keys=await service.list_keys(db, claims["sub"]))
+
+@@ -189,4 +190,5 @@ async def revoke_key(key_id: str, claims: dict = Depends(auth.validate_token),
+                      db: AsyncSession = Depends(get_db)):
+     """Revoke one of the caller's keys. A read key cannot revoke other keys."""
++    customer.reject_session(claims)
+     return await _revoke(db, claims["sub"], key_id)
+
+diff --git a/client/app.json b/client/app.json
+index f5a1223..d45d8c4 100644
+--- a/client/app.json
++++ b/client/app.json
+@@ -9,4 +9,7 @@
+     "ios": {
+       "supportsTablet": true,
++      "infoPlist": {
++        "com.posthog.posthog.CAPTURE_PUSH_NOTIFICATION_OPENED": false
++      },
+       "bundleIdentifier": "com.example.recipe-base"
+     },
+@@ -28,5 +31,6 @@
+       ["expo-router", { "sitemap": false }],
+       "expo-secure-store",
+-      "expo-web-browser"
++      "expo-web-browser",
++      "expo-localization"
+     ],
+     "experiments": {
+diff --git a/client/package.json b/client/package.json
+index 6255318..a4922ba 100644
+--- a/client/package.json
++++ b/client/package.json
+@@ -56,4 +56,5 @@
+   },
+   "dependencies": {
++    "@posthog/react-native-plugin": "3.1.0",
+     "@react-native-async-storage/async-storage": "2.2.0",
+     "@rn-primitives/label": "1.5.2",
+@@ -64,7 +65,11 @@
+     "clsx": "2.1.1",
+     "expo": "58.1.4",
++    "expo-application": "~58.1.2",
+     "expo-constants": "~58.0.16",
+     "expo-crypto": "~58.0.9",
++    "expo-device": "~58.0.5",
++    "expo-file-system": "~58.0.18",
+     "expo-linking": "~58.0.17",
++    "expo-localization": "~58.0.5",
+     "expo-router": "~58.1.1",
+     "expo-secure-store": "~58.0.4",
+@@ -73,4 +78,6 @@
+     "expo-web-browser": "~58.1.0",
+     "nativewind": "4.2.7",
++    "posthog-js": "1.467.3",
++    "posthog-react-native": "5.5.1",
+     "react": "19.3.0",
+     "react-dom": "19.3.0",
+diff --git a/client/src/analytics/page-view.ts b/client/src/analytics/page-view.ts
+index 2423f2c..f2edf48 100644
+--- a/client/src/analytics/page-view.ts
++++ b/client/src/analytics/page-view.ts
+@@ -1,5 +1,5 @@
+ /** iOS and Android send no page views. See `page-view.web.ts`. */
+
+-export type PageLabel = "/" | "/login" | "/home";
++export type PageLabel = "/" | "/login" | "/home" | "/account";
+
+ export function resetAnalyticsForTests() {}
+diff --git a/client/src/analytics/page-view.web.ts b/client/src/analytics/page-view.web.ts
+index e7afbbf..30a41c2 100644
+--- a/client/src/analytics/page-view.web.ts
++++ b/client/src/analytics/page-view.web.ts
+@@ -11,6 +11,7 @@
+
+ import { useEffect, useRef } from "react";
++import { trackPostHogPage } from "@/recipes/posthog/browser.web";
+
+-export type PageLabel = "/" | "/login" | "/home";
++export type PageLabel = "/" | "/login" | "/home" | "/account";
+
+ type AnalyticsConfig = { website_id: string; send_url: string };
+@@ -30,4 +31,5 @@ function optedOut(): boolean {
+ export async function trackPageView(page: PageLabel): Promise<void> {
+   if (optedOut()) return;
++  if (await trackPostHogPage(page)) return;
+
+   configRequest ??= fetch("/api/analytics/config", { credentials: "omit", referrerPolicy: "no-referrer" })
+diff --git a/client/src/app/(app)/home.tsx b/client/src/app/(app)/home.tsx
+index 90fbead..4a7d556 100644
+--- a/client/src/app/(app)/home.tsx
++++ b/client/src/app/(app)/home.tsx
+@@ -4,7 +4,8 @@
+  */
+
++import { Link } from "expo-router";
+ import type { Metadata } from "expo-router/server";
+ import { useEffect } from "react";
+-import { View } from "react-native";
++import { Platform, View } from "react-native";
+
+ import { usePageView } from "@/analytics/page-view";
+@@ -36,7 +37,15 @@ export default function Home() {
+       title={TITLE}
+       headerEnd={
+-        <Button variant="ghost" onPress={() => void signOut()}>
+-          <Text>Sign out</Text>
+-        </Button>
++        <>
++          {/* customer-auth: account linking is web only in this recipe version. */}
++          {Platform.OS === "web" ? (
++            <Link href="/account" className="flex min-h-11 flex-row items-center rounded-sm px-sm">
++              <Text>Account</Text>
++            </Link>
++          ) : null}
++          <Button variant="ghost" onPress={() => void signOut()}>
++            <Text>Sign out</Text>
++          </Button>
++        </>
+       }
+     >
+diff --git a/client/src/app/_layout.tsx b/client/src/app/_layout.tsx
+index 2134a4c..7bee6f3 100644
+--- a/client/src/app/_layout.tsx
++++ b/client/src/app/_layout.tsx
+@@ -10,4 +10,5 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
+ import { AppearanceProvider, useAppearance } from "@/design/appearance";
+ import { nativeThemeVars, navigationTheme } from "@/design/theme";
++import { NativePostHogBoundary } from "@/recipes/posthog/native-boundary";
+ import { SessionProvider } from "@/session";
+
+@@ -37,5 +38,7 @@ export default function RootLayout() {
+       <AppearanceProvider>
+         <SessionProvider>
+-          <ThemedApp />
++          <NativePostHogBoundary>
++            <ThemedApp />
++          </NativePostHogBoundary>
+         </SessionProvider>
+       </AppearanceProvider>
+diff --git a/client/src/app/index.tsx b/client/src/app/index.tsx
+index a547cc2..1f7a6ca 100644
+--- a/client/src/app/index.tsx
++++ b/client/src/app/index.tsx
+@@ -33,5 +33,5 @@ export default function Landing() {
+       <Text variant="h1">{APP_NAME}</Text>
+       <Text variant="muted">{APP_DESCRIPTION}</Text>
+-      <View className="flex-row flex-wrap gap-md">
++      <View nativeID="posthog-replay-safe" className="flex-row flex-wrap gap-md">
+         {/* Link outside: the web page gets a real <a href> that looks like a button. */}
+         <Link href="/home" asChild>
+diff --git a/client/src/app/login.tsx b/client/src/app/login.tsx
+index cdc9b97..4fae24d 100644
+--- a/client/src/app/login.tsx
++++ b/client/src/app/login.tsx
+@@ -15,4 +15,5 @@ import { Button } from "@/components/button";
+ import { Page } from "@/components/page";
+ import { Text } from "@/components/text";
++import { CustomerAuth } from "@/recipes/customer-auth/CustomerAuth";
+ import { safeNextPath, SignInError, useSession, type SessionStatus } from "@/session";
+ import { isServerPath, openServerPage } from "@/session/server-page";
+@@ -54,9 +55,10 @@ export function messageFor(code: string | undefined, status: SessionStatus): str
+ export default function Login() {
+   usePageView("/login");
+-  const { status, signIn } = useSession();
++  const { status, signIn, refresh } = useSession();
+   const params = useLocalSearchParams<{ next?: string; error?: string }>();
+   const [busy, setBusy] = useState(false);
+   const [failure, setFailure] = useState<string | undefined>();
+   const next = safeNextPath(typeof params.next === "string" ? params.next : undefined);
++  const customerNext = params.next === next ? next : undefined;
+
+   if (status === "signed_in") {
+@@ -110,4 +112,7 @@ export default function Login() {
+       </Button>
+       <Text variant="small">Use a Google account approved by the app operator.</Text>
++      {/* customer-auth: web only; the iOS and Android build renders nothing. A
++          successful sign-in refreshes the session, and the redirect above opens `next`. */}
++      {status !== "loading" && status !== "not_configured" ? <CustomerAuth onAuthenticated={refresh} next={customerNext} /> : null}
+     </Page>
+   );
+diff --git a/client/src/session/provider.web.tsx b/client/src/session/provider.web.tsx
+index 1bd819b..8ddca28 100644
+--- a/client/src/session/provider.web.tsx
++++ b/client/src/session/provider.web.tsx
+@@ -12,4 +12,5 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import type { ReactNode } from "react";
+
++import { clearAnonymousId } from "@/recipes/posthog/browser.web";
+ import { SessionContext } from "./context";
+ import { DEFAULT_STREAM_ACCEPT, streamText } from "./stream";
+@@ -103,4 +104,5 @@ export function SessionProvider({ children }: { children: ReactNode }) {
+       });
+       if (response.status === 204) {
++        clearAnonymousId();
+         epochRef.current += 1;
+         setState({ status: "signed_out" });
+diff --git a/client/tests/analytics.test.web.ts b/client/tests/analytics.test.web.ts
+index cd34bdc..e7123ca 100644
+--- a/client/tests/analytics.test.web.ts
++++ b/client/tests/analytics.test.web.ts
+@@ -9,4 +9,8 @@
+ import { resetAnalyticsForTests, trackPageView, type PageLabel } from "@/analytics/page-view";
+
++jest.mock("@/recipes/posthog/browser.web", () => ({
++  trackPostHogPage: jest.fn(async () => false),
++}));
++
+ type Call = { url: string; init: RequestInit };
+ let calls: Call[];
+diff --git a/config/app.toml b/config/app.toml
+index e158445..c6dd761 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -8,4 +8,16 @@ auth_allowed_emails = ""
+ app_base_url = "http://localhost:8000"
+
++[customer_auth]
++# Blank disables customer sign-in. synthetic, sandbox, or public. See the recipe guide.
++mode = ""
++origin = ""
++
+ [llms_txt]
+ llms_txt_public_url = ""
++
++[analytics]
++provider = "posthog"
++
++[posthog]
++project_token = ""
++native_replay_enabled = false
+diff --git a/config/render.toml b/config/render.toml
+index ccc8e65..ce91312 100644
+--- a/config/render.toml
++++ b/config/render.toml
+@@ -5,2 +5,7 @@ auto_create_tables = false
+ app_base_url = ""
+ client_ip_header = "cf-connecting-ip"
++
++[customer_auth]
++# Blank disables customer sign-in. Use sandbox or public only with a wired code sender.
++mode = ""
++origin = ""
+diff --git a/tests/integration/test_composed_customer_posthog.py b/tests/integration/test_composed_customer_posthog.py
+new file mode 100644
+index 0000000..da15283
+--- /dev/null
++++ b/tests/integration/test_composed_customer_posthog.py
+@@ -0,0 +1,217 @@
++"""A fresh Expo install with customer auth and PostHog."""
++
++import json
++
++import httpx
++import pytest
++from pydantic import SecretStr
++
++from app import posthog_recipe, telemetry
++from app.main import app
++from tests import google_fake
++from tests.integration import test_agent_keys as agent_keys
++from tests.integration import test_customer_auth_phone as customer
++
++customer_runtime = customer.customer_runtime
++phone = customer.phone
++phone_functions = customer.phone_functions
++keys = agent_keys.keys
++CONFIG = "/api/analytics/posthog/config"
++MOBILE_CONFIG = "/api/analytics/posthog/mobile-config"
++CONSENT = "/api/analytics/posthog/replay-consent"
++
++
++@pytest.fixture
++def posthog(monkeypatch):
++    settings = posthog_recipe.PostHogConfig(
++        project_token="phc_synthetic",
++        send_person_email=True,
++        replay_enabled=True,
++        native_replay_enabled=True,
++        native_replay_consented_emails=(google_fake.OWNER_EMAIL,),
++    )
++    monkeypatch.setattr(posthog_recipe, "_load_settings", lambda: settings)
++    monkeypatch.setattr(posthog_recipe.policy, "provider", "posthog")
++    monkeypatch.setattr(telemetry.settings, "telemetry_id_secret", SecretStr("synthetic"))
++    return settings
++
++
++async def browser_csrf(client):
++    session = await client.get("/auth/session")
++    return {"X-CSRF-Token": session.json()["csrf_token"], "Origin": google_fake.BASE_URL}
++
++
++async def test_customer_analytics_match_on_web_and_phone_without_email(
++    customer_runtime, google_client, phone, posthog, monkeypatch, google,
++):
++    events = []
++    monkeypatch.setattr(app.state, "submit_analytics_event", events.append, raising=False)
++    email = google_fake.OWNER_EMAIL
++    owner = await customer.enroll(google_client, customer_runtime, email=email)
++    credential = customer.bearer(await customer.phone_token(google_client, phone, email=email))
++    browser = await google_client.get(CONFIG)
++    native = await phone.get(MOBILE_CONFIG, headers=credential)
++    assert browser.status_code == native.status_code == 200
++    analytics_id = telemetry.telemetry_user_id(owner)
++    assert browser.json()["user_id"] == native.json()["user_id"] == analytics_id
++    assert browser.json()["customer_replay_paths"] == native.json()["replay_paths"] == []
++    assert browser.json()["replay_enabled"] is False
++    for reply in (browser, native):
++        assert reply.headers["Cache-Control"] == "private, no-store"
++        assert email not in reply.text
++        assert owner not in reply.text
++
++    for client, headers, zone in (
++        (google_client, await browser_csrf(google_client), "Europe/London"),
++        (phone, credential, "America/Los_Angeles"),
++    ):
++        saved = await client.patch("/api/me", json={"timezone": zone}, headers=headers)
++        assert saved.status_code == 200, saved.text
++
++    seen = []
++
++    def receive(request):
++        seen.append(json.loads(request.content))
++        return httpx.Response(200)
++
++    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
++        send = posthog_recipe.make_sender(client)
++        assert send is not None
++        for event in events:
++            await send(event)
++    assert [event["event"] for event in seen] == [
++        "sign_in_succeeded", "profile_updated", "profile_updated",
++    ]
++    assert [event["properties"]["caller_kind"] for event in seen] == ["mobile", "web", "mobile"]
++    assert {event["distinct_id"] for event in seen} == {browser.json()["user_id"]}
++    assert email not in json.dumps(seen)
++    assert owner not in json.dumps(seen)
++    assert not any("$set" in event["properties"] for event in seen)
++
++    google_client.cookies.clear()
++    await google_fake.sign_in(google_client, google)
++    operator = await google_client.get(CONFIG)
++    assert operator.json()["user_id"] == telemetry.telemetry_user_id(google_fake.OWNER_ID)
++    assert operator.json()["user_id"] != browser.json()["user_id"]
++
++
++async def test_replay_consent_is_owned_reversible_and_respects_provider(
++    customer_runtime, google_client, phone, posthog, monkeypatch,
++):
++    await customer.enroll(google_client, customer_runtime)
++    token = customer.bearer(await customer.phone_token(google_client, phone))
++    csrf = await browser_csrf(google_client)
++    allow = {"allowed": True, "revision": 0}
++    deny = {"allowed": False}
++    off = {**deny, "revision": 0}
++    assert (await google_client.get(CONSENT)).json() == off
++    forbidden = await google_client.put(CONSENT, json=allow, headers=csrf)
++    assert forbidden.status_code == 409
++
++    monkeypatch.setattr(posthog, "customer_replay_enabled", True)
++    assert (await google_client.get(CONFIG)).json()["customer_replay_paths"] == []
++    assert (await phone.get(MOBILE_CONFIG, headers=token)).json()["replay_paths"] == []
++    assert (await google_client.put(CONSENT, json=allow)).status_code == 403
++    malformed = await google_client.put(
++        CONSENT, json={"allowed": "true", "revision": 0}, headers=csrf,
++    )
++    assert malformed.status_code == 422
++    assert (await google_client.put(CONSENT, json={**allow, "owner_id": "other"}, headers=csrf)
++            ).status_code == 422
++    assert (await google_client.put(CONSENT, json=allow, headers={**csrf, "Sec-GPC": "1"})
++            ).status_code == 409
++    written = await google_client.put(CONSENT, json=allow, headers=csrf)
++    assert written.json() == {**allow, "revision": 1}
++    assert (await phone.get(CONSENT, headers=token)).json() == {**allow, "revision": 1}
++    assert (await google_client.get(CONFIG)).json()["customer_replay_paths"] == ["/home"]
++    assert (await phone.get(MOBILE_CONFIG, headers=token)).json()["replay_paths"] == []
++    monkeypatch.setattr(posthog, "customer_native_replay_paths", ("/home",))
++    monkeypatch.setattr(posthog, "native_replay_enabled", False)
++    assert (await phone.get(MOBILE_CONFIG, headers=token)).json()["replay_paths"] == []
++    monkeypatch.setattr(posthog, "native_replay_enabled", True)
++    assert (await phone.get(MOBILE_CONFIG, headers=token)).json()["replay_paths"] == ["/home"]
++    assert (await google_client.get(CONFIG, headers={"DNT": "1"})).json() is None
++    assert (await phone.get(MOBILE_CONFIG, headers={**token, "Sec-GPC": "1"})).json() is None
++
++    google_client.cookies.clear()
++    await customer.enroll(google_client, customer_runtime, email="second@example.net")
++    assert (await google_client.get(CONSENT)).json() == off
++    assert (await google_client.get(CONFIG)).json()["customer_replay_paths"] == []
++    assert (await google_client.get(MOBILE_CONFIG)).status_code == 403
++    assert (await phone.get(MOBILE_CONFIG, headers=customer.bearer("mbl1.invalid"))
++            ).status_code == 401
++
++    monkeypatch.setattr(posthog_recipe.policy, "provider", "umami")
++    assert (await phone.get(MOBILE_CONFIG, headers=token)).json() is None
++    withdrawn = await phone.put(CONSENT, json=deny, headers={**token, "DNT": "1"})
++    assert withdrawn.json() == {**deny, "revision": 2}
++    monkeypatch.setattr(posthog_recipe.policy, "provider", "posthog")
++    assert (await phone.get(MOBILE_CONFIG, headers=token)).json()["replay_paths"] == []
++
++
++async def test_withdrawal_fences_an_opt_in_from_an_earlier_revision(
++    customer_runtime, google_client, phone, posthog, monkeypatch,
++):
++    await customer.enroll(google_client, customer_runtime)
++    headers = customer.bearer(await customer.phone_token(google_client, phone))
++    csrf = await browser_csrf(google_client)
++    initial = await google_client.get(CONSENT)
++    monkeypatch.setattr(posthog, "customer_replay_enabled", True)
++    monkeypatch.setattr(posthog, "customer_native_replay_paths", ("/home",))
++
++    withdrawn = await phone.put(CONSENT, json={"allowed": False}, headers=headers)
++    assert withdrawn.json() == {"allowed": False, "revision": 1}
++    queued = {"allowed": True, "revision": initial.json()["revision"]}
++    stale = await google_client.put(CONSENT, json=queued, headers=csrf)
++    assert stale.status_code == 409
++    assert stale.json() == {"detail": "consent_changed"}
++    assert (await google_client.get(CONFIG)).json()["customer_replay_paths"] == []
++    assert (await phone.get(MOBILE_CONFIG, headers=headers)).json()["replay_paths"] == []
++
++    renewed = {"allowed": True, "revision": withdrawn.json()["revision"]}
++    written = await google_client.put(CONSENT, json=renewed, headers=csrf)
++    assert written.json() == {"allowed": True, "revision": 2}
++    assert (await phone.get(MOBILE_CONFIG, headers=headers)).json()["replay_paths"] == ["/home"]
++
++
++async def test_consent_rejects_operator_browser_and_agent_key(google_client, google, posthog, keys):
++    agent = agent_keys._headers(keys["alice_read"], agent_keys.ALICE)
++    assert (await google_client.get(CONSENT, headers=agent)).status_code == 403
++    assert (await google_client.put(CONSENT, json={"allowed": False}, headers=agent)
++            ).status_code == 403
++    assert (await google_client.get(CONSENT)).status_code == 401
++
++    await google_fake.sign_in(google_client, google)
++    assert (await google_client.get(CONSENT)).status_code == 403
++    reply = await google_client.put(
++        CONSENT, json={"allowed": False}, headers=await browser_csrf(google_client),
++    )
++    assert reply.status_code == 403
++    assert reply.json() == {"detail": "customer_session_required"}
++
++
++async def test_signed_out_customer_flow_cookie_preserves_anonymous_config(
++    customer_runtime, google_client, posthog,
++):
++    assert (await google_client.get("/auth/customer/session")).status_code == 200
++    config = await google_client.get(CONFIG)
++    assert config.status_code == 200
++    assert config.json()["user_id"] is None
++    assert config.json()["replay_enabled"] is True
++
++
++async def test_revoked_customer_sessions_cannot_get_analytics_config(
++    customer_runtime, google_client, phone, posthog, db_session,
++):
++    from datetime import UTC, datetime
++    from sqlalchemy import update
++    from app.db.customer_models import CustomerSession
++    from app.db.models import MobileSession
++
++    await customer.enroll(google_client, customer_runtime)
++    token = customer.bearer(await customer.phone_token(google_client, phone))
++    await db_session.execute(update(CustomerSession).values(revoked=True))
++    await db_session.execute(update(MobileSession).values(revoked_at=datetime.now(UTC)))
++    await db_session.commit()
++    assert (await google_client.get(CONFIG)).json() is None
++    assert (await phone.get(MOBILE_CONFIG, headers=token)).status_code == 401
+diff --git a/tests/unit/test_analytics_config.py b/tests/unit/test_analytics_config.py
+index f1d42d5..e0bd7dd 100644
+--- a/tests/unit/test_analytics_config.py
++++ b/tests/unit/test_analytics_config.py
+@@ -2,4 +2,5 @@ import pytest
+ from fastapi.testclient import TestClient
+
++from app.analytics import policy
+ from app.config import settings
+ from app.main import app
+@@ -16,4 +17,5 @@ WEBSITE_ID = "11111111-1111-4111-8111-111111111111"
+ ])
+ def test_missing_or_invalid_umami_config_disables_analytics(monkeypatch, site, url):
++    monkeypatch.setattr(policy, "provider", "umami")
+     monkeypatch.setattr(settings, "umami_website_id", site)
+     monkeypatch.setattr(settings, "umami_send_url", url)
+@@ -26,4 +28,5 @@ def test_missing_or_invalid_umami_config_disables_analytics(monkeypatch, site, u
+
+ def test_analytics_config_exposes_only_website_and_collection_endpoint(monkeypatch):
++    monkeypatch.setattr(policy, "provider", "umami")
+     monkeypatch.setattr(settings, "umami_website_id", WEBSITE_ID)
+     monkeypatch.setattr(settings, "umami_send_url", "https://collector.example/api/send")

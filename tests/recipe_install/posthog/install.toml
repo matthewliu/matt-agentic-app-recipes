@@ -1,0 +1,28 @@
+hosts = ["expo"]
+prerequisites = []
+setup = []
+migrations = true
+
+[[verify]]
+guide = "pnpm install --no-frozen-lockfile"
+run = "pnpm install --no-frozen-lockfile"
+
+[[verify]]
+guide = ".venv/bin/python -m pytest -q tests/unit/test_posthog_recipe.py tests/unit/test_posthog_native.py"
+run = ".venv/bin/python -m pytest -q tests/unit/test_posthog_recipe.py tests/unit/test_posthog_native.py"
+
+[[verify]]
+guide = "pnpm --filter client typecheck"
+run = "pnpm --filter client typecheck"
+
+[[verify]]
+guide = "pnpm --filter client test --runInBand"
+run = "pnpm --filter client test --runInBand"
+
+[[verify]]
+guide = "pnpm --filter client export:web"
+run = "pnpm --filter client export:web"
+
+[[not_run]]
+guide = "pnpm --filter client ios and pnpm --filter client android"
+reason = "Native development builds and replay playback need platform tooling and an approved test project."

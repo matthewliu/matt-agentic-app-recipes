@@ -1,0 +1,101 @@
+diff --git a/.env.example b/.env.example
+index a83b43a..5e053a1 100644
+--- a/.env.example
++++ b/.env.example
+@@ -40,4 +40,8 @@ SESSION_SECRET=
+ # Empty is normal: keys from `recipe-base login` live in the database.
+ AGENT_CREDENTIALS=
+
++# Recipe ai-backend: server-only key for the live AI provider. Leave empty
++# while [ai].provider = "fake". Policy lives in the [ai] table of config/*.toml.
++AI_API_KEY=
++
+
+diff --git a/app/auth/mobile.py b/app/auth/mobile.py
+index 349cc20..462a242 100644
+--- a/app/auth/mobile.py
++++ b/app/auth/mobile.py
+@@ -106,6 +106,8 @@ NATIVE_APP_OPERATIONS = frozenset(
+     {
+         "app.routes.me:get_me",
+         "app.routes.me:update_me",
++        # Recipe ai-backend: allow the phone app to call chat.
++        "app.routes.recipe_ai:chat",
+     }
+ )
+
+diff --git a/app/main.py b/app/main.py
+index fac06c4..b984267 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -16,6 +16,7 @@ from app.db.engine import engine
+ from app.request_logging import RequestLoggingMiddleware
+ from app.routes import analytics
+ from app.routes import auth, cli_login, cli_pages, health, llms_txt, me, mobile_auth
++from app.routes import recipe_ai
+
+
+ @asynccontextmanager
+@@ -80,6 +81,8 @@ app.include_router(me.router, prefix="/api")
+ # GET /llms.txt: off (404) until [llms_txt].llms_txt_public_url is set.
+ app.include_router(llms_txt.router)
+ app.include_router(analytics.router, prefix="/api")
++# Recipe ai-backend: AI endpoints for the browser and the phone app, excluded from OpenAPI.
++app.include_router(recipe_ai.router)
+ # GET /robots.txt and /sitemap.xml (app/web_client.py).
+ app.include_router(web_client.router)
+
+diff --git a/config/app.toml b/config/app.toml
+index e158445..0c6a2df 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -9,3 +9,22 @@ app_base_url = "http://localhost:8000"
+
+ [llms_txt]
+ llms_txt_public_url = ""
++
++[ai]
++# Recipe ai-backend. The fake provider makes no network calls.
++# AI_API_KEY is a secret: set it in .env, never here.
++provider = "fake"
++live_enabled = false
++retention_policy_approved = false
++model = ""
++max_output_tokens = 512
++max_output_chars = 8000
++timeout_seconds = 45
++requests_per_window = 10
++output_tokens_per_window = 5120
++window_seconds = 3600
++max_users = 1000
++max_concurrent = 8
++app_budget_usd = 0
++user_budget_usd = 0
++request_reservation_usd = 0
+diff --git a/config/render.toml b/config/render.toml
+index ccc8e65..141c3f5 100644
+--- a/config/render.toml
++++ b/config/render.toml
+@@ -4,3 +4,22 @@ auto_create_tables = false
+ [auth]
+ app_base_url = ""
+ client_ip_header = "cf-connecting-ip"
++
++[ai]
++# Recipe ai-backend. Keep the fake provider until live use is approved.
++# AI_API_KEY is a secret: set it on the Render service, never here.
++provider = "fake"
++live_enabled = false
++retention_policy_approved = false
++model = ""
++max_output_tokens = 512
++max_output_chars = 8000
++timeout_seconds = 45
++requests_per_window = 10
++output_tokens_per_window = 5120
++window_seconds = 3600
++max_users = 1000
++max_concurrent = 8
++app_budget_usd = 0
++user_budget_usd = 0
++request_reservation_usd = 0

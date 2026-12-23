@@ -1,0 +1,2 @@
+reason = "The install fixtures do not yet record this recipe on the Expo universal client of the pinned Bootstrap app."
+blocker = "No recorded recipe@expo install fixture yet; the frontend harness checks are the current proof."

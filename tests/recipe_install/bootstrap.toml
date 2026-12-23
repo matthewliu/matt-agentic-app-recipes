@@ -1,0 +1,10 @@
+# The Bootstrap revision that the install fixtures use. The workflow checks it out from the
+# public mirror, with no credential.
+#
+# This Expo-only template uses /api/me and includes the customer phone sign-in hooks.
+repository = "matthewliu/matt-agentic-app-bootstrap"
+sha = "7896a1386cd28ec9002a516e0aa56485dba7446d"
+
+# The fixtures expect these exact create-app inputs. The patches contain the slug.
+slug = "recipe-base"
+description = "Recipe readiness test app"

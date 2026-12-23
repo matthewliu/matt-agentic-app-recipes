@@ -1,0 +1,442 @@
+diff --git a/.env.example b/.env.example
+index a83b43a..5f14a3f 100644
+--- a/.env.example
++++ b/.env.example
+@@ -40,4 +40,7 @@ SESSION_SECRET=
+ # Empty is normal: keys from `recipe-base login` live in the database.
+ AGENT_CREDENTIALS=
+
+-
++# Stripe Checkout (stripe-checkout recipe). Only for [checkout].mode = "stripe_sandbox".
++# Sandbox sk_test_ secret key and the dedicated endpoint whsec_ signing secret.
++STRIPE_SECRET_KEY=
++STRIPE_WEBHOOK_SECRET=
+diff --git a/app/auth/middleware.py b/app/auth/middleware.py
+index e418ab3..4f311ed 100644
+--- a/app/auth/middleware.py
++++ b/app/auth/middleware.py
+@@ -43,7 +43,7 @@ from fastapi import Depends, HTTPException, Request
+ from sqlalchemy.ext.asyncio import AsyncSession
+
+ from app import telemetry
+-from app.auth import agent_keys, key_store, mobile
++from app.auth import agent_keys, customer, key_store, mobile
+ from app.config import auth_settings
+ from app.config_files import is_hosted
+ from app.db.engine import get_db
+@@ -374,6 +374,8 @@ async def validate_token(request: Request, db: AsyncSession = Depends(get_db)) -
+
+     The database session opens a connection only when a key is looked up.
+     """
++    if request.headers.get("authorization") is None and customer.has_session(request):
++        return await customer.validate_session(request, db)
+     require_configured()
+     authorization = request.headers.get("authorization")
+     if authorization is not None:
+diff --git a/app/db/migrations/env.py b/app/db/migrations/env.py
+index d2e8e5f..505b326 100644
+--- a/app/db/migrations/env.py
++++ b/app/db/migrations/env.py
+@@ -11,5 +11,6 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
+ from app.config import settings
+
+-# Import all models so Alembic can detect them
++# Register the recipe tables on the host model registry.
++from app.db import checkout_models, customer_models  # noqa: F401
+ from app.db.models import Base
+
+diff --git a/app/main.py b/app/main.py
+index fac06c4..da609f5 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -10,23 +10,104 @@ from starlette.middleware.sessions import SessionMiddleware
+
+ from app import web_client
+ from app.analytics import delivery
++from app.auth import customer_mobile
+ from app.auth.middleware import session_middleware_kwargs
+ from app.config import settings
++from app.db.checkout_models import CheckoutAccount
+ from app.db.engine import engine
+ from app.request_logging import RequestLoggingMiddleware
++from app.services.customer_identity import CUSTOMER_OWNER_PREFIX, account_for_owner
+ from app.routes import analytics
+-from app.routes import auth, cli_login, cli_pages, health, llms_txt, me, mobile_auth
++from app.routes import (
++    auth,
++    checkout,
++    cli_login,
++    cli_pages,
++    customer_auth,
++    health,
++    llms_txt,
++    me,
++    mobile_auth,
++)
++
++
++async def billing_account(db, authenticated_owner_id):
++    binding = await db.get(CheckoutAccount, authenticated_owner_id)
++    if binding:
++        return binding.account_id
++    if authenticated_owner_id.startswith(CUSTOMER_OWNER_PREFIX):
++        return (await account_for_owner(db, authenticated_owner_id)).id
++    return authenticated_owner_id
++
++
++def init_checkout(app: FastAPI) -> None:
++    """Select the stripe-checkout adapter from [checkout].mode (recipe stripe-checkout)."""
++    import os
++    import secrets
++
++    from app.auth.middleware import base_url
++    from app.routes.checkout import checkout_settings
++    from app.services.checkout import CatalogItem, MockCheckout
++    from app.services.stripe_sandbox import StripeSandboxCheckout
++    from app.services.stripe_test_verifier import StripeTestVerifier
++
++    mode = checkout_settings.mode
++    if mode == "stripe_sandbox":
++        origin = base_url()
++        if origin is None:
++            raise ValueError("Configure the app origin before starting Checkout")
++        app.state.checkout_provider = StripeSandboxCheckout(
++            catalog={
++                "pilot_once": CatalogItem(
++                    checkout_settings.once_price_id, "payment", 101, "usd", "pilot_premium"
++                ),
++                "pilot_monthly": CatalogItem(
++                    checkout_settings.monthly_price_id, "subscription", 202, "usd", "pilot_premium"
++                ),
++            },
++            secret_key=os.environ["STRIPE_SECRET_KEY"],
++            webhook_secret=os.environ["STRIPE_WEBHOOK_SECRET"],
++            app_origin=origin,
++            success_url=origin + "/billing/success",
++            cancel_url=origin + "/billing/cancel",
++            account_resolver=billing_account,
++        )
++    elif mode in {"mock", "stripe_test"}:
++        signing_material = secrets.token_hex(32).encode("ascii")
++        app.state.checkout_mock = MockCheckout(
++            catalog={
++                "pilot_once": CatalogItem(
++                    "price_mock_once", "payment", 101, "usd", "pilot_premium"
++                ),
++                "pilot_monthly": CatalogItem(
++                    "price_mock_monthly", "subscription", 202, "usd", "pilot_premium"
++                ),
++            },
++            signing_secret=signing_material,
++            sdk_verifier=StripeTestVerifier(signing_material) if mode == "stripe_test" else None,
++            account_resolver=billing_account,
++        )
++    elif mode:
++        raise ValueError("Unknown checkout mode")
+
+
+ @asynccontextmanager
+ async def lifespan(app: FastAPI):
+     """Startup/shutdown lifecycle for the application."""
++    init_checkout(app)
+     if settings.auto_create_tables:
+         # Dev convenience: auto-create tables. Use Alembic for production migrations.
+         from app.db.models import Base
+
+         async with engine.begin() as conn:
+             await conn.run_sync(Base.metadata.create_all)
++    # customer-auth: this app has no code sender yet, so no runtime is built and
++    # every customer route returns 503 customer_auth_disabled. To enable it, set
++    # [customer_auth].mode to sandbox or public and build the runtime here with
++    # CustomerRuntime.from_config(sender=<host code sender>, success_path="/home").
++    app.state.customer_runtime = None
++    # customer-auth: let signed-in customers confirm phone app sign-in.
++    customer_mobile.register(app)
+     async with delivery(app):
+         yield
+     # Shutdown: dispose the engine
+@@ -69,6 +150,7 @@ app.add_middleware(RequestLoggingMiddleware)
+ # Routers
+ app.include_router(health.router)
+ app.include_router(auth.router)
++app.include_router(customer_auth.router)
+ # The HTML pages come before the JSON routes, so /auth/cli/keys/{key_id}
+ # never takes /auth/cli/keys/manage.
+ app.include_router(cli_pages.router)
+@@ -80,6 +162,7 @@ app.include_router(me.router, prefix="/api")
+ # GET /llms.txt: off (404) until [llms_txt].llms_txt_public_url is set.
+ app.include_router(llms_txt.router)
+ app.include_router(analytics.router, prefix="/api")
++app.include_router(checkout.router, prefix="/api")
+ # GET /robots.txt and /sitemap.xml (app/web_client.py).
+ app.include_router(web_client.router)
+
+diff --git a/app/routes/auth.py b/app/routes/auth.py
+index 7a54c1f..964807d 100644
+--- a/app/routes/auth.py
++++ b/app/routes/auth.py
+@@ -20,11 +20,15 @@ from authlib.integrations.starlette_client import OAuth
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response
+
+ from fastapi.responses import RedirectResponse
++from sqlalchemy.ext.asyncio import AsyncSession
+
+
+ from app import telemetry
++from app.auth import customer
+ from app.auth import middleware as auth
+ from app.config import auth_settings
++from app.db.engine import get_db
++from app.routes import customer_auth
+
+ GOOGLE_DISCOVERY_URL = "https://accounts.google.com/.well-known/openid-configuration"
+ # Google documents both forms of the ID token `iss` claim.
+@@ -191,7 +195,7 @@ async def current_session(request: Request, claims: dict = Depends(auth.validate
+     """The caller's identity. People also get the CSRF token for writes."""
+     body = {"user_id": claims["sub"], "auth_method": claims["auth_method"],
+             "scopes": claims["scopes"]}
+-    if claims["auth_method"] == "session":
++    if claims["auth_method"] in {"session", "customer"}:
+         body["email"] = claims.get("email")
+         body["csrf_token"] = request.session.get(auth.SESSION_CSRF)
+         # The kind of a person's session, as GET /auth/mobile/session reports it.
+@@ -203,7 +207,9 @@ async def current_session(request: Request, claims: dict = Depends(auth.validate
+
+
+ @router.post("/logout", status_code=204)
+-async def logout(request: Request):
++async def logout(request: Request, db: AsyncSession = Depends(get_db)):
++    if customer.has_session(request):
++        return await customer_auth.logout(request, db)
+     auth.require_configured()
+     if request.headers.get("authorization") is not None:
+         raise HTTPException(status_code=400, detail="logout_is_for_browser_sessions")
+diff --git a/app/routes/cli_login.py b/app/routes/cli_login.py
+index 3ca18e9..36a4c46 100644
+--- a/app/routes/cli_login.py
++++ b/app/routes/cli_login.py
+@@ -28,7 +28,7 @@ from pydantic import (
+ )
+ from sqlalchemy.ext.asyncio import AsyncSession
+
+-from app.auth import agent_keys
++from app.auth import agent_keys, customer
+ from app.auth import middleware as auth
+ from app.db.engine import get_db
+ from app.services import cli_login_service as service
+@@ -181,6 +181,7 @@ async def exchange_token(body: CliTokenRequest, request: Request, response: Resp
+ async def list_keys(claims: dict = Depends(auth.validate_token),
+                     db: AsyncSession = Depends(get_db)):
+     """The caller's keys, including AGENT_CREDENTIALS entries (read-only here)."""
++    customer.reject_session(claims)
+     return CliKeyList(keys=await service.list_keys(db, claims["sub"]))
+
+
+@@ -188,6 +189,7 @@ async def list_keys(claims: dict = Depends(auth.validate_token),
+ async def revoke_key(key_id: str, claims: dict = Depends(auth.validate_token),
+                      db: AsyncSession = Depends(get_db)):
+     """Revoke one of the caller's keys. A read key cannot revoke other keys."""
++    customer.reject_session(claims)
+     return await _revoke(db, claims["sub"], key_id)
+
+
+diff --git a/client/src/analytics/page-view.ts b/client/src/analytics/page-view.ts
+index 2423f2c..f2edf48 100644
+--- a/client/src/analytics/page-view.ts
++++ b/client/src/analytics/page-view.ts
+@@ -1,6 +1,6 @@
+ /** iOS and Android send no page views. See `page-view.web.ts`. */
+
+-export type PageLabel = "/" | "/login" | "/home";
++export type PageLabel = "/" | "/login" | "/home" | "/account";
+
+ export function resetAnalyticsForTests() {}
+
+diff --git a/client/src/analytics/page-view.web.ts b/client/src/analytics/page-view.web.ts
+index e7afbbf..ce300c0 100644
+--- a/client/src/analytics/page-view.web.ts
++++ b/client/src/analytics/page-view.web.ts
+@@ -11,7 +11,7 @@
+
+ import { useEffect, useRef } from "react";
+
+-export type PageLabel = "/" | "/login" | "/home";
++export type PageLabel = "/" | "/login" | "/home" | "/account";
+
+ type AnalyticsConfig = { website_id: string; send_url: string };
+
+diff --git a/client/src/app/(app)/home.tsx b/client/src/app/(app)/home.tsx
+index 90fbead..6abce0e 100644
+--- a/client/src/app/(app)/home.tsx
++++ b/client/src/app/(app)/home.tsx
+@@ -3,15 +3,17 @@
+  * with your own screens; docs/add-a-resource.md lists the steps.
+  */
+
++import { Link } from "expo-router";
+ import type { Metadata } from "expo-router/server";
+ import { useEffect } from "react";
+-import { View } from "react-native";
++import { Platform, View } from "react-native";
+
+ import { usePageView } from "@/analytics/page-view";
+ import { APP_NAME } from "@/app-info";
+ import { Button } from "@/components/button";
+ import { Page } from "@/components/page";
+ import { Text } from "@/components/text";
++import { BillingLink } from "@/recipes/stripe-checkout/billing";
+ import { useSession } from "@/session";
+
+ const TITLE = `Home · ${APP_NAME}`;
+@@ -35,15 +37,27 @@ export default function Home() {
+     <Page
+       title={TITLE}
+       headerEnd={
+-        <Button variant="ghost" onPress={() => void signOut()}>
+-          <Text>Sign out</Text>
+-        </Button>
++        <>
++          {/* customer-auth: account linking is web only in this recipe version. */}
++          {Platform.OS === "web" ? (
++            <Link href="/account" className="flex min-h-11 flex-row items-center rounded-sm px-sm">
++              <Text>Account</Text>
++            </Link>
++          ) : null}
++          <Button variant="ghost" onPress={() => void signOut()}>
++            <Text>Sign out</Text>
++          </Button>
++        </>
+       }
+     >
+       <View className="gap-xs">
+         <Text variant="h1">You are signed in</Text>
+         {email ? <Text variant="muted">Signed in as {email}</Text> : null}
+       </View>
++
++      <View className="items-start">
++        <BillingLink />
++      </View>
+     </Page>
+   );
+ }
+diff --git a/client/src/app/login.tsx b/client/src/app/login.tsx
+index cdc9b97..4fae24d 100644
+--- a/client/src/app/login.tsx
++++ b/client/src/app/login.tsx
+@@ -14,6 +14,7 @@ import { APP_NAME } from "@/app-info";
+ import { Button } from "@/components/button";
+ import { Page } from "@/components/page";
+ import { Text } from "@/components/text";
++import { CustomerAuth } from "@/recipes/customer-auth/CustomerAuth";
+ import { safeNextPath, SignInError, useSession, type SessionStatus } from "@/session";
+ import { isServerPath, openServerPage } from "@/session/server-page";
+
+@@ -53,11 +54,12 @@ export function messageFor(code: string | undefined, status: SessionStatus): str
+
+ export default function Login() {
+   usePageView("/login");
+-  const { status, signIn } = useSession();
++  const { status, signIn, refresh } = useSession();
+   const params = useLocalSearchParams<{ next?: string; error?: string }>();
+   const [busy, setBusy] = useState(false);
+   const [failure, setFailure] = useState<string | undefined>();
+   const next = safeNextPath(typeof params.next === "string" ? params.next : undefined);
++  const customerNext = params.next === next ? next : undefined;
+
+   if (status === "signed_in") {
+     // The backend can send a browser here with a server page as `next`, such
+@@ -109,6 +111,9 @@ export default function Login() {
+         <Text className="text-signin-ink">Sign in with Google</Text>
+       </Button>
+       <Text variant="small">Use a Google account approved by the app operator.</Text>
++      {/* customer-auth: web only; the iOS and Android build renders nothing. A
++          successful sign-in refreshes the session, and the redirect above opens `next`. */}
++      {status !== "loading" && status !== "not_configured" ? <CustomerAuth onAuthenticated={refresh} next={customerNext} /> : null}
+     </Page>
+   );
+ }
+diff --git a/config/app.toml b/config/app.toml
+index e158445..d766332 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -7,5 +7,16 @@ auto_create_tables = false
+ auth_allowed_emails = ""
+ app_base_url = "http://localhost:8000"
+
++[customer_auth]
++# Blank disables customer sign-in. synthetic, sandbox, or public. See the recipe guide.
++mode = ""
++origin = ""
++
+ [llms_txt]
+ llms_txt_public_url = ""
++
++[checkout]
++# Empty disables billing routes. "mock", "stripe_test", or "stripe_sandbox".
++mode = ""
++once_price_id = ""
++monthly_price_id = ""
+diff --git a/config/render.toml b/config/render.toml
+index ccc8e65..fe5c1e5 100644
+--- a/config/render.toml
++++ b/config/render.toml
+@@ -4,3 +4,14 @@ auto_create_tables = false
+ [auth]
+ app_base_url = ""
+ client_ip_header = "cf-connecting-ip"
++
++[customer_auth]
++# Blank disables customer sign-in. Use sandbox or public only with a wired code sender.
++mode = ""
++origin = ""
++
++[checkout]
++# Empty disables billing routes. "mock", "stripe_test", or "stripe_sandbox".
++mode = ""
++once_price_id = ""
++monthly_price_id = ""
+diff --git a/pyproject.toml b/pyproject.toml
+index 198a6ef..c4c2bbd 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -25,6 +25,8 @@ dependencies = [
+     # CLI runtime deps (R13): per-app CLI ships with the app.
+     "typer>=0.12",
+     "rich>=13",
++    # stripe-checkout recipe: local webhook signature verification only.
++    "stripe==17.1.0",
+ ]
+
+ [project.scripts]
+diff --git a/tests/integration/test_composed_checkout.py b/tests/integration/test_composed_checkout.py
+new file mode 100644
+index 0000000..50fdfcd
+--- /dev/null
++++ b/tests/integration/test_composed_checkout.py
+@@ -0,0 +1,26 @@
++"""Check startup wiring for this combined install."""
++
++import pytest
++from fastapi import FastAPI
++
++from app.auth import middleware
++from app.main import billing_account, init_checkout
++from app.routes.checkout import checkout_settings
++
++
++@pytest.mark.parametrize(("mode", "state_name"), [
++    ("mock", "checkout_mock"),
++    ("stripe_sandbox", "checkout_provider"),
++])
++def test_startup_uses_the_customer_aware_billing_resolver(monkeypatch, mode, state_name):
++    monkeypatch.setattr(checkout_settings, "mode", mode)
++    monkeypatch.setattr(checkout_settings, "once_price_id", "price_test_once")
++    monkeypatch.setattr(checkout_settings, "monthly_price_id", "price_test_monthly")
++    monkeypatch.setattr(middleware, "base_url", lambda: "https://billing.example.test")
++    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_" + "placeholder")
++    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_" + "x" * 32)
++
++    test_app = FastAPI()
++    init_checkout(test_app)
++
++    assert getattr(test_app.state, state_name).account_resolver is billing_account

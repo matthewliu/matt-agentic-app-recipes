@@ -1,0 +1,9 @@
+{
+  "name": "agentic-app-recipes",
+  "private": true,
+  "description": "Recipe catalog. This file only gives the repository-root commands. Recipes install into apps, not from here.",
+  "packageManager": "pnpm@10.34.9",
+  "scripts": {
+    "themes": "node tools/frontend-harness/scripts/themes.mjs"
+  }
+}

@@ -1,0 +1,103 @@
+diff --git a/.env.example b/.env.example
+index a83b43a..2c8d781 100644
+--- a/.env.example
++++ b/.env.example
+@@ -40,4 +40,8 @@ SESSION_SECRET=
+ # Empty is normal: keys from `recipe-base login` live in the database.
+ AGENT_CREDENTIALS=
+
++# Error reporting: the DSN of this app's own Sentry project. Leave it empty
++# here, so local runs and tests send nothing. Set it in the host settings.
++SENTRY_DSN=
++
+
+diff --git a/app/main.py b/app/main.py
+index fac06c4..068b7cd 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -13,6 +13,7 @@ from app.analytics import delivery
+ from app.auth.middleware import session_middleware_kwargs
+ from app.config import settings
+ from app.db.engine import engine
++from app.error_reporting import with_error_reporting
+ from app.request_logging import RequestLoggingMiddleware
+ from app.routes import analytics
+ from app.routes import auth, cli_login, cli_pages, health, llms_txt, me, mobile_auth
+@@ -37,7 +38,7 @@ app = FastAPI(
+     title="recipe-base",
+     description="Recipe readiness test app",
+     version="0.1.0",
+-    lifespan=lifespan,
++    lifespan=with_error_reporting(lifespan),
+ )
+
+ # CORS
+diff --git a/app/request_logging.py b/app/request_logging.py
+index 5290963..c0ba2e0 100644
+--- a/app/request_logging.py
++++ b/app/request_logging.py
+@@ -11,6 +11,7 @@ from starlette.responses import JSONResponse
+ from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+ from app import telemetry
++from app.error_reporting import report_request_error
+
+ logger = logging.getLogger(__name__)
+ if not logger.handlers:
+@@ -52,6 +53,7 @@ class RequestLoggingMiddleware:
+         try:
+             await self.app(scope, receive, send_response)
+         except Exception as exc:
++            report_request_error(exc, scope)
+             error_type = type(exc).__name__
+             summary = StackSummary.extract(walk_tb(exc.__traceback__), limit=-4, lookup_lines=False)
+             frames = [
+diff --git a/config/app.toml b/config/app.toml
+index e158445..9e49ea5 100644
+--- a/config/app.toml
++++ b/config/app.toml
+@@ -9,3 +9,7 @@ app_base_url = "http://localhost:8000"
+
+ [llms_txt]
+ llms_txt_public_url = ""
++
++[sentry]
++# Shown on each error event. render.toml sets the deployed value.
++environment = "development"
+diff --git a/config/render.toml b/config/render.toml
+index ccc8e65..3e27e93 100644
+--- a/config/render.toml
++++ b/config/render.toml
+@@ -4,3 +4,6 @@ auto_create_tables = false
+ [auth]
+ app_base_url = ""
+ client_ip_header = "cf-connecting-ip"
++
++[sentry]
++environment = "production"
+diff --git a/pyproject.toml b/pyproject.toml
+index 198a6ef..7792b4e 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -10,6 +10,7 @@ dependencies = [
+     "asyncpg>=0.29",
+     "alembic>=1.13",
+     "pydantic-settings>=2.0",
++    "sentry-sdk==3.1.0",
+     "pyjwt[crypto]>=2.8",
+     "cryptography>=42.0",
+     # Floor for Render's eMudhra CA advisory (see Dockerfile).
+diff --git a/render.yaml b/render.yaml
+index c11ccf8..0a95c89 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -32,6 +32,9 @@ services:
+         sync: false
+       - key: SESSION_SECRET
+         generateValue: true
++      # Error reporting. Empty or missing means off.
++      - key: SENTRY_DSN
++        sync: false
+       - key: TELEMETRY_ID_SECRET
+         generateValue: true
+       # Break-glass agent keys: hashes only, never keys. Keys from `login`
