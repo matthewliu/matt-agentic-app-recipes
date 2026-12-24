@@ -80,7 +80,7 @@ To serve fewer themes or use another port, add options, for example `pnpm themes
 
 | Recipe | Adds | Stage |
 | --- | --- | --- |
-| [Customer sign-in](recipes/customer-auth/RECIPE.md) | Email-code and Google sign-in, explicit account linking, and customer sessions in the Expo phone app. | Sandbox adapter and local checks |
+| [Customer sign-in](recipes/customer-auth/RECIPE.md) | Public customer accounts: email-code and Google sign-in, explicit account linking, and customer sessions in the Expo phone app. Bootstrap's own sign-in is for the owner and approved emails only. | Sandbox adapter and local checks |
 | [Stripe Checkout](recipes/stripe-checkout/RECIPE.md) | Expo web checkout for one-time purchases and subscriptions, with account-level feature access. | Hosted Stripe sandbox adapter |
 | [Expo contact picker](recipes/expo-contact-picker/RECIPE.md) | A Contacts screen in the Bootstrap Expo app: pick one email or phone number on iOS, or type it on Android and the web. | Native device checks pending |
 | [Mobile purchases](recipes/mobile-purchases/RECIPE.md) | A subscription in the Bootstrap Expo app's iOS build, tested with Xcode StoreKit, with verified grants on the person's Bootstrap account. | Xcode test profile |
@@ -206,7 +206,9 @@ Each page recipe adds one screen with demo data. A page needs the UI kit. Withou
 
 ### Customer sign-in
 
-- **Adds:** email-code and Google sign-in for customers, explicit account linking, and customer sessions in the Expo phone app. Customers are separate from the app owner's allowlist.
+Bootstrap's own Google sign-in is owner sign-in. It admits only the emails in the app's allowlist, such as the owner, admins, or a team, and it has no public sign-up. Install this recipe when the public must create accounts.
+
+- **Adds:** public customer accounts with email-code and Google sign-in, explicit account linking, and customer sessions in the Expo phone app. Customer accounts are separate from owner accounts.
 - **Needs:** the app's Google OAuth client, the Bootstrap `/api/me` route and migration `004`, and a mail sender on HTTPS. The recipe is in a sandbox pilot.
 - **Cost:** none beyond Google and the mail sender.
 - **A person:**
