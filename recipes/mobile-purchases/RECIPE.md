@@ -1,6 +1,8 @@
 # Mobile purchases
 
-Recipe ID `mobile-purchases`, version `0.4.0` (synthetic pilot).
+Recipe ID `mobile-purchases`, version `0.4.1` (synthetic pilot).
+
+Version 0.4.1 tells you to commit `pnpm-lock.yaml` after `pnpm install`. The app's Docker build and CI install with a frozen lockfile. The recipe code does not change.
 
 Test an iOS digital subscription and restore against a dedicated FastAPI purchase API. Verified events update account-level feature access, with the same grant rule as web payments. The base overlay is a server library: a purchase gateway, a synthetic ledger, and a router factory. The phone app and the Xcode StoreKit test are in the [StoreKit profile](storekit/README.md).
 
@@ -120,6 +122,8 @@ pnpm --filter client test --runInBand
 pnpm --filter client export:web
 grep -rl "Purchases are in the phone app" client/dist/_expo/static/js/web
 ```
+
+If `pnpm install` changes `pnpm-lock.yaml`, commit it with the recipe. The app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when `pnpm-lock.yaml` does not match the `package.json` files.
 
 The profile's Mac checks need Xcode. See [Build and accept on a Mac](storekit/README.md#build-and-accept-on-a-mac).
 

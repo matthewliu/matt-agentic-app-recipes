@@ -16,7 +16,6 @@ Apply the combined `host.patch` once. Standalone patches expect the pristine hos
 | `client/src/app/(app)/home.tsx` | Keep the Account and Billing links. |
 | `client/src/app/login.tsx` | Add the customer form to the web sign-in screen. Pass `next` only when the query contains a valid path. |
 | `config/app.toml` and `config/render.toml` | Keep both settings tables. Customer enrollment and real provider calls stay off. |
-| `pyproject.toml` | Pin the Stripe SDK for local validation. |
 | `tests/integration/test_composed_checkout.py` | Check that both Checkout adapters use the combined account resolver. |
 
 The existing customer test checks that a paid customer keeps access after linking and a host user with the same Google account gets a separate unpaid billing account. The fixture also runs the full app tests, Expo tests, web export, and the combined Alembic chain on disposable Postgres. The standalone workflow jobs still run their own Postgres harnesses. Neither job sends an email or starts a live Checkout session.

@@ -1,6 +1,8 @@
 # Lifecycle email
 
-Recipe ID `lifecycle-email`, version `0.5.0`.
+Recipe ID `lifecycle-email`, version `0.5.1`.
+
+Version 0.5.1 tells you to commit `pnpm-lock.yaml` after `pnpm install`. The app's Docker build and CI install with a frozen lockfile. The recipe code does not change.
 
 This recipe sends a consent-gated onboarding sequence, for example a welcome email and one follow-up. The state is durable in the app database. An in-process runner sends due mail, and each mail has a one-click unsubscribe link. Verification codes and account notices stay in the [transactional email recipe](../transactional-email/RECIPE.md).
 
@@ -343,7 +345,7 @@ Unsubscribes and suppressions stay after a test reset. A tester who unsubscribed
 
 ## Install record
 
-In `.recipes/installed.json`, use the key `"lifecycle-email"` and `"version": "0.5.0"`. Record each owned file above with its installed SHA-256. Record these choices:
+In `.recipes/installed.json`, use the key `"lifecycle-email"` and `"version": "0.5.1"`. Record each owned file above with its installed SHA-256. Record these choices:
 
 | Choice | Values |
 | --- | --- |
@@ -363,6 +365,8 @@ pnpm --filter client typecheck
 pnpm --filter client test --runInBand
 pnpm --filter client export:web
 ```
+
+If `pnpm install` changes `pnpm-lock.yaml`, commit it with the recipe. The app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when `pnpm-lock.yaml` does not match the `package.json` files.
 
 To run the browser checks on the exported app, install Playwright Chromium if needed. The tests use stub responses at 1440 px and 390 px. They make no provider calls.
 

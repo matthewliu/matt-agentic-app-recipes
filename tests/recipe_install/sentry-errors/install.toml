@@ -4,6 +4,12 @@ prerequisites = []
 setup = []
 migrations = false
 
+# Install step 4. `uv add` edits pyproject.toml and uv.lock. The runner then installs with
+# `uv sync --locked --extra dev`, which fails if the two files do not match.
+[[dependencies]]
+guide = "uv add sentry-sdk==3.1.0"
+run = "uv add sentry-sdk==3.1.0"
+
 [[verify]]
 guide = ".venv/bin/python -c \"from app.telemetry import current_actor_email, get_request_context; from app.request_logging import ResponseAbortedError\""
 run = ".venv/bin/python -c \"from app.telemetry import current_actor_email, get_request_context; from app.request_logging import ResponseAbortedError\""

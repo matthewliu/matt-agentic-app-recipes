@@ -1,6 +1,8 @@
 # Sentry error reporting
 
-Recipe ID `sentry-errors`, version `0.1.0`.
+Recipe ID `sentry-errors`, version `0.1.1`.
+
+Version 0.1.1 adds the Python dependency with `uv add` and commits `uv.lock`. Bootstrap apps use uv with a committed `uv.lock`. Their Docker build runs `uv sync --locked`, so the 0.1.0 step (`pip install`, no `uv.lock` update) failed the deploy. The recipe code does not change. An app on 0.1.0 runs `uv lock`, then commits `uv.lock`.
 
 Send an email to the app owner when the FastAPI API has an unhandled error. The API sends one event for each failure to the app's own Sentry project. Each event has the request ID, so the owner can find the matching log line. Reporting stays off until `SENTRY_DSN` is set. Only the API process uses Sentry. The web app, the Expo app, the CLI, and the MCP server do not get a DSN.
 
@@ -60,13 +62,16 @@ Do these steps in the Sentry web app. Prices were checked on 2026-12-19. Check t
    If the command fails, stop. Do not copy files. Update the app to a Bootstrap release that has all three names first. Without `app.telemetry`, the app does not start. Without `ResponseAbortedError`, the app does not start when `SENTRY_DSN` is set. Without `current_actor_email`, no error event is sent when `send_user_email` is `true`.
 2. Create a branch in the app. Record the catalog commit and the app commit before you copy files.
 3. Copy `overlay/` into the app. Compare each destination that already exists and resolve any overlap first.
-4. Add the dependency to `pyproject.toml`, then install it with `pip install -e ".[dev]"` in the app's virtual environment:
+4. Add the dependency with uv. Run these commands from the app root:
 
-   ```toml
-   "sentry-sdk==3.1.0",
+   ```sh
+   uv add sentry-sdk==3.1.0
+   uv sync --locked --extra dev
    ```
 
-   The exact pin keeps production on the version these tests passed. Bootstrap has no Python lockfile, so a range would install newer releases at each deploy. Treat a version change as a recipe update and run the tests again.
+   `uv add` writes the pin to `pyproject.toml` and updates `uv.lock`. `uv sync` installs the app again with its dev tools. Do not use `pip install`: it does not update `uv.lock`. Commit `pyproject.toml` and `uv.lock` together. The app's Dockerfile and CI run `uv sync --locked`, and they stop when the two files do not match.
+
+   The exact pin keeps production on the version these tests passed. Treat a version change as a recipe update and run the tests again.
 
 5. Make the shared edit in `app/request_logging.py`. Import the capture function:
 
@@ -235,13 +240,13 @@ It queues one event tagged `check: sentry-errors` and prints the event ID. The S
 
 ## Install record
 
-In `.recipes/installed.json`, use `"sentry-errors"` as the key and `"version": "0.1.0"`. Set `choices` to `{"environment": "<the [sentry] environment value on the host>"}`. Record the seven owned files with `"kind": "owned"`. Record these shared files with `"kind": "shared"` and an `"integration"` field:
+In `.recipes/installed.json`, use `"sentry-errors"` as the key and `"version": "0.1.1"`. Set `choices` to `{"environment": "<the [sentry] environment value on the host>"}`. Record the seven owned files with `"kind": "owned"`. Record these shared files with `"kind": "shared"` and an `"integration"` field:
 
 | File | Integration |
 | --- | --- |
 | `app/request_logging.py` | Error capture call in the request middleware |
 | `app/main.py` | Lifespan wrapper for error reporting |
-| `pyproject.toml` | `sentry-sdk` dependency |
+| `pyproject.toml`, `uv.lock` | `sentry-sdk` dependency |
 | `config/app.toml`, `config/render.toml` | `[sentry]` table |
 | `.env.example`, `render.yaml` | `SENTRY_DSN` name |
 | `tests/unit/test_render_blueprint.py`, `tests/unit/test_config_files.py` | Guard test entries |
@@ -251,6 +256,6 @@ Use the actual catalog and app commits and the installed SHA-256 hashes, in the 
 ## Roll back
 
 1. Remove `SENTRY_DSN` from the host settings and restart the app. Reporting stops at once.
-2. Revert the shared edits, then remove the owned files and the dependency. Compare installed hashes with local edits first.
+2. Revert the shared edits, then remove the owned files. Remove the dependency with `uv remove sentry-sdk` and commit `pyproject.toml` and `uv.lock` together. Compare installed hashes with local edits first.
 3. Remove the recipe's install record.
 4. Events already in Sentry stay for the plan's retention period (30 days on the free plan). Delete the Sentry project to delete them sooner.

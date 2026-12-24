@@ -102,18 +102,19 @@ jobs:
 
       - uses: astral-sh/setup-uv@v7
 
+      # The pnpm version comes from "packageManager" in the catalog package.json.
+      # The action stops when a second version is given here.
       - uses: pnpm/action-setup@v6
-        with:
-          version: 10
 
       - uses: actions/setup-node@v7
         with:
           node-version: "26"
 
+      # Bootstrap has its own uv.lock. --locked installs the exact locked versions and
+      # stops when uv.lock does not match its pyproject.toml.
       - name: Install the Bootstrap CLI
-        run: |
-          python -m venv _bootstrap/.venv
-          _bootstrap/.venv/bin/pip install -q -e _bootstrap
+        working-directory: _bootstrap
+        run: uv sync -q --locked
 
       - name: Install ${{ matrix.recipe }} and run its checks
         env:

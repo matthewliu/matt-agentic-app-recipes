@@ -1,6 +1,8 @@
 # PostHog
 
-Recipe ID `posthog`, version `0.3.1-preview`.
+Recipe ID `posthog`, version `0.3.2-preview`.
+
+Version 0.3.2-preview tells you to commit `pnpm-lock.yaml` after `pnpm install`, and the [sandbox runbook](SANDBOX.md) installs Bootstrap and the app with uv. The recipe code does not change.
 
 Use PostHog to measure activation, retention, and feature use. This recipe adds masked replay on web, iOS, and Android. It uses the same successful API events for web, native, CLI, and MCP actions. The web experiment hook can measure an app-owned prompt. The phone app also sends screen views.
 
@@ -139,7 +141,7 @@ Each public recording covers one screen. It stops on navigation or when the wind
 
 ## Verify and roll back
 
-Run `.venv/bin/python -m pytest -q tests/unit/test_posthog_recipe.py tests/unit/test_posthog_native.py`. Run `pnpm install --no-frozen-lockfile` in a fresh checkout. Run `pnpm --filter client typecheck`, `pnpm --filter client test --runInBand`, and `pnpm --filter client export:web`. Confirm that the browser sends one page view and that a native API request uses `caller_kind=mobile` in the server event.
+Run `.venv/bin/python -m pytest -q tests/unit/test_posthog_recipe.py tests/unit/test_posthog_native.py`. Run `pnpm install --no-frozen-lockfile` in a fresh checkout. If it changes `pnpm-lock.yaml`, commit it with the recipe: the app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when the lockfile does not match. Run `pnpm --filter client typecheck`, `pnpm --filter client test --runInBand`, and `pnpm --filter client export:web`. Confirm that the browser sends one page view and that a native API request uses `caller_kind=mobile` in the server event.
 
 Use the [sandbox runbook](SANDBOX.md) for the live demo.
 
