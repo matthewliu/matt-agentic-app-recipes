@@ -1,6 +1,8 @@
 # Stripe sandbox Checkout
 
-Recipe ID `stripe-checkout`, version `0.5.0-sandbox`.
+Recipe ID `stripe-checkout`, version `0.5.1-sandbox`.
+
+Version 0.5.1-sandbox adds the Stripe SDK with `uv add` and commits `uv.lock`. Bootstrap apps use uv with a committed `uv.lock`. Their Docker build runs `uv sync --locked`, so the 0.5.0-sandbox step (`pip install`, no `uv.lock` update) failed the deploy. It also tells you to commit `pnpm-lock.yaml` after `pnpm install`. The recipe code does not change. An app on 0.5.0-sandbox runs `uv lock`, then commits `uv.lock`.
 
 Add hosted Stripe **test-mode** Checkout for one-time purchases and subscriptions. The server selects the price, fixes the return URLs, and binds each payment source to an authenticated owner and billing account. Signed events grant access; refunds revoke only their source. Normal cancellation retains access through the paid period. The synthetic adapter remains available for offline tests.
 
@@ -34,7 +36,7 @@ The catalog-only `checks/postgres_check.py` verifies migrations and concurrency 
 ```json
 {
   "stripe-checkout": {
-    "version": "0.5.0-sandbox",
+    "version": "0.5.1-sandbox",
     "catalog_commit": "<full catalog Git commit>",
     "app_base_commit": "<full app Git commit before integration>",
     "choices": {"mode": "stripe_sandbox", "api_version": "2024-06-20", "phone_checkout": false},
@@ -57,7 +59,14 @@ Use a Google Bootstrap app with `app.config.FileConfigSettings` and `config/app.
 1. Copy the owned files. In `app/main.py`, import `checkout` from `app.routes` and include `checkout.router` with `prefix="/api"` before any SPA fallback. Preserve the host's authentication, CSRF, scopes, and ownership checks.
 2. Import `checkout_models` in Alembic's `env.py`. Its `Base` is the host's existing `Base`; retain other model imports and metadata. Inspect the single migration head with `.venv/bin/alembic -c app/db/migrations/alembic.ini heads` and set the original migration's `down_revision`, initially `002`, to it. The two later recipe migrations form one chain. Stop on duplicate revision IDs. If the command shows more than one head, another recipe already added a branch. Run `.venv/bin/alembic -c app/db/migrations/alembic.ini merge -m "merge recipe heads" heads` to create a merge revision. If your app predates the migration template and has no `script.py.mako`, write the revision in `app/db/migrations/versions/`. Use a `down_revision` tuple of all heads and empty `upgrade()` and `downgrade()` functions. Change only the `down_revision` of the recipe's first revision that no database has applied. Keep the recipe's later revisions chained as shipped. Never edit a revision that a database has already applied. A reviewer approves a merge revision before it reaches a shared database.
 3. Run the host's migration command. A fresh installation applies all three migrations. The grant migration refuses nonempty orders from the earlier summary-only prototype: those records need verified source reconciliation. The sandbox migration accepts existing source-grant installations and preserves their paid bindings. Adding customer auth does **not** require discarding paid orders or rerunning the prototype reconciliation.
-4. Add `stripe==17.1.0` to `[project].dependencies` in the host's `pyproject.toml`, then reinstall with `.venv/bin/pip install -e ".[dev]"`. A Bootstrap app has no Python lock file; if the host has one, update it too. The signature verifier uses `stripe.Webhook.construct_event` locally; API requests use the host's HTTPX dependency. The standalone verification used `httpx==0.29.0`. No global Stripe client or global API key is configured.
+4. Add the Stripe SDK with uv. Run these commands from the app root:
+
+   ```sh
+   uv add stripe==17.1.0
+   uv sync --locked --extra dev
+   ```
+
+   `uv add` writes the pin to `pyproject.toml` and updates `uv.lock`. `uv sync` installs the app again with its dev tools. Do not use `pip install`: it does not update `uv.lock`. Commit `pyproject.toml` and `uv.lock` together. The app's Dockerfile and CI run `uv sync --locked`, and they stop when the two files do not match. The signature verifier uses `stripe.Webhook.construct_event` locally; API requests use the host's HTTPX dependency. The standalone verification used `httpx==0.29.0`. No global Stripe client or global API key is configured.
 5. Add `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` to `.env.example` with empty values. Declare both in `render.yaml` under the web service's `envVars` with `sync: false`, and set the values in the Render dashboard only for `stripe_sandbox`. Put policy in the `[checkout]` table of `config/app.toml` and `config/render.toml`. Initialize the selected adapter during the existing app lifespan. Missing sandbox settings or invalid keys/URLs must fail startup. An unset mode disables billing routes; an unknown mode must not enable them.
 
 ```toml
@@ -239,6 +248,8 @@ pnpm --filter client test --runInBand
 pnpm --filter client export:web
 ```
 
+If `pnpm install` changes `pnpm-lock.yaml`, commit it with the recipe. The app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when `pnpm-lock.yaml` does not match the `package.json` files.
+
 To run the browser checks on the exported app, install Playwright Chromium if needed. The tests use stub responses at 1440 px and 390 px. They make no provider calls.
 
 ```sh
@@ -270,4 +281,4 @@ Before a hosted demonstration, separately record the approved test Prices, endpo
 
 ## Rollback
 
-Unset `mode` and restart to disable routes. Retain account bindings, grants, orders, and receipts while deliveries can retry. The sandbox migration refuses downgrade while sandbox orders exist. On a disposable fixture only, remove its synthetic sandbox history before rehearsing downgrade to the inspected prior revision. Then remove owned files and shared wiring. If later migrations depend on these revisions, use a new removal migration. Do not downgrade paid installations to the summary-only prototype or discard billing history to bypass migration checks.
+Unset `mode` and restart to disable routes. Retain account bindings, grants, orders, and receipts while deliveries can retry. The sandbox migration refuses downgrade while sandbox orders exist. On a disposable fixture only, remove its synthetic sandbox history before rehearsing downgrade to the inspected prior revision. Then remove owned files and shared wiring. Remove the SDK with `uv remove stripe` and commit `pyproject.toml` and `uv.lock` together. If later migrations depend on these revisions, use a new removal migration. Do not downgrade paid installations to the summary-only prototype or discard billing history to bypass migration checks.

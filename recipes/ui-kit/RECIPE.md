@@ -1,6 +1,8 @@
 # UI kit
 
-Recipe ID `ui-kit`, version `0.12.0`.
+Recipe ID `ui-kit`, version `0.12.1`.
+
+Version 0.12.1 tells you to commit `pnpm-lock.yaml` with `client/package.json` (see [Dependencies](#dependencies)). The app's Docker build and CI install with a frozen lockfile. The kit code does not change.
 
 Version 0.12.0 lets each theme set its own type scale and density. Before this version, all themes used the same text sizes and spacing.
 
@@ -133,7 +135,7 @@ Copy the files under [overlay](overlay/) into the app root. The recipe owns thes
 
 ## Dependencies
 
-Add these packages to `client/package.json` at these versions. Keep a version that the app already pins. Then run `pnpm install` from the app root. Do not run `npm install` in `client/`. The app is a pnpm workspace, and npm makes a second lock file.
+Add these packages to `client/package.json` at these versions. Keep a version that the app already pins. Then run `pnpm install` from the app root. Do not run `npm install` in `client/`. The app is a pnpm workspace, and npm makes a second lock file. Commit `client/package.json` and `pnpm-lock.yaml` together. The app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when the two files do not match.
 
 | Package | Version |
 | --- | --- |

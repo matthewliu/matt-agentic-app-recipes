@@ -23,4 +23,4 @@ run = "pnpm --filter client export:web"
 
 [components]
 customer-auth = "48aecd82aae8bc5ee67b2426f348b7b05c34c660af51a4b77722ba7a089ef8a9"
-stripe-checkout = "9c73c391c8375dc9791594c0be0908a4648546705004b4a975f9f155c4f879a2"
+stripe-checkout = "fea640f98bc674072fc3ff43c05bca64e919d6495809b0da7cacd12e2b0d2ed0"

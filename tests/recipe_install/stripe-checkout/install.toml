@@ -4,6 +4,12 @@ prerequisites = []
 setup = []
 migrations = true
 
+# Install step 4. `uv add` edits pyproject.toml and uv.lock. The runner then installs with
+# `uv sync --locked --extra dev`, which fails if the two files do not match.
+[[dependencies]]
+guide = "uv add stripe==17.1.0"
+run = "uv add stripe==17.1.0"
+
 [[verify]]
 guide = ".venv/bin/python -m pytest -q tests/integration/test_checkout_recipe.py tests/integration/test_stripe_sandbox_recipe.py tests/integration/test_checkout_sqlite_migration.py"
 run = ".venv/bin/python -m pytest -q tests/integration/test_checkout_recipe.py tests/integration/test_stripe_sandbox_recipe.py tests/integration/test_checkout_sqlite_migration.py"

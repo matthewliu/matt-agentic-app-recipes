@@ -9,9 +9,8 @@ Start on localhost. Use a dedicated PostHog project, approved testers, and synth
 1. Check out the public Bootstrap revision in the [recipe install pin](../../tests/recipe_install/bootstrap.toml). From the Bootstrap checkout, install the CLI and generate the test app.
 
    ```sh
-   python3 -m venv .venv
-   .venv/bin/pip install -e .
-   .venv/bin/agentic-app-bootstrap create-app posthog-local --no-github --no-deploy
+   uv sync --locked
+   uv run agentic-app-bootstrap create-app posthog-local --no-github --no-deploy
    cd ../posthog-local
    git init -b main
    git add -- .
@@ -21,8 +20,7 @@ Start on localhost. Use a dedicated PostHog project, approved testers, and synth
 2. Apply the [PostHog recipe](RECIPE.md) to the generated app. Install the Python dependencies and start the local database with Docker running.
 
    ```sh
-   python3 -m venv .venv
-   .venv/bin/pip install -e '.[dev]'
+   uv sync --locked --extra dev
    test -f .env || cp .env.example .env
    docker compose up -d --wait db
    .venv/bin/posthog-local-migrate

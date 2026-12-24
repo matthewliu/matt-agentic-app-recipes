@@ -75,18 +75,6 @@ index ccc8e65..3e27e93 100644
 +
 +[sentry]
 +environment = "production"
-diff --git a/pyproject.toml b/pyproject.toml
-index 198a6ef..7792b4e 100644
---- a/pyproject.toml
-+++ b/pyproject.toml
-@@ -10,6 +10,7 @@ dependencies = [
-     "asyncpg>=0.29",
-     "alembic>=1.13",
-     "pydantic-settings>=2.0",
-+    "sentry-sdk==3.1.0",
-     "pyjwt[crypto]>=2.8",
-     "cryptography>=42.0",
-     # Floor for Render's eMudhra CA advisory (see Dockerfile).
 diff --git a/render.yaml b/render.yaml
 index c11ccf8..0a95c89 100644
 --- a/render.yaml

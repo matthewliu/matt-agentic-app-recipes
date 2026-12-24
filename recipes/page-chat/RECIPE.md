@@ -1,6 +1,8 @@
 # Chat page
 
-Recipe ID `page-chat`, version `0.4.1`.
+Recipe ID `page-chat`, version `0.4.2`.
+
+Version 0.4.2 tells you to commit `pnpm-lock.yaml` with `client/package.json` (see [Dependencies](#dependencies)). The app's Docker build and CI install with a frozen lockfile. The page code does not change.
 
 Version 0.4.1 makes the page pass `pnpm --filter client lint` (`expo lint`). Before, the chat files gave about 40 errors from the React Compiler rules, and a generated app's CI failed. Behavior does not change. These are the code changes:
 
@@ -49,7 +51,7 @@ Every theme styles the chat page through the UI kit.
 
 ## Dependencies
 
-Add this package to `client/package.json` at this version. Keep a version that the app already pins. Then run `pnpm install` from the app root. Do not run `npm install` in `client/`. The app is a pnpm workspace, and npm makes a second lock file.
+Add this package to `client/package.json` at this version. Keep a version that the app already pins. Then run `pnpm install` from the app root. Do not run `npm install` in `client/`. The app is a pnpm workspace, and npm makes a second lock file. Commit `client/package.json` and `pnpm-lock.yaml` together. The app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when the two files do not match.
 
 | Package | Version |
 | --- | --- |

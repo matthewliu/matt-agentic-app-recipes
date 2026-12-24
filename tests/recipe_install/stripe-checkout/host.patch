@@ -160,16 +160,3 @@ index ccc8e65..26596a4 100644
 +mode = ""
 +once_price_id = ""
 +monthly_price_id = ""
-diff --git a/pyproject.toml b/pyproject.toml
-index 198a6ef..c4c2bbd 100644
---- a/pyproject.toml
-+++ b/pyproject.toml
-@@ -25,6 +25,8 @@ dependencies = [
-     # CLI runtime deps (R13): per-app CLI ships with the app.
-     "typer>=0.12",
-     "rich>=13",
-+    # stripe-checkout recipe: local webhook signature verification only.
-+    "stripe==17.1.0",
- ]
-
- [project.scripts]

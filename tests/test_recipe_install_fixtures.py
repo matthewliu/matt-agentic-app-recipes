@@ -219,7 +219,7 @@ def test_recipe_has_a_complete_fixture(recipe: str) -> None:
 
 @pytest.mark.parametrize("recipe", READY)
 def test_changed_guide_commands_name_the_gap(recipe: str) -> None:
-    for step in fixture(recipe).get("verify", []):
+    for step in [*fixture(recipe).get("dependencies", []), *fixture(recipe).get("verify", [])]:
         assert step.get("cwd", "app") in {"app", "frontend", "client", "mobile", "catalog"}
         if step["run"] != step["guide"]:
             assert step.get("gap", "").strip(), f"{recipe}: {step['guide']!r} changed, no gap note"
@@ -233,7 +233,7 @@ def test_guide_commands_match_the_current_guide(recipe: str) -> None:
     text = (ROOT / "recipes" / recipe / "RECIPE.md").read_text()
     lines = {line.strip() for line in text.splitlines()}
     spans = set(re.findall(r"`([^`\n]+)`", text))
-    for step in fixture(recipe).get("verify", []):
+    for step in [*fixture(recipe).get("dependencies", []), *fixture(recipe).get("verify", [])]:
         guide = step["guide"]
         if "/path/to/" in guide:
             # The guide shows a placeholder path; the fixture substitutes it and names the gap.
@@ -251,6 +251,26 @@ def test_migrations_flag_matches_the_overlay(recipe: str) -> None:
     copies = fixture(recipe).get("copies", [])
     ships = ships or any(copy["to"].startswith(f"{runner_module.VERSIONS}/") for copy in copies)
     assert bool(fixture(recipe).get("migrations")) is ships, f"{recipe}: migrations must be {ships}"
+
+
+@pytest.mark.parametrize("name", [*READY, *COMPOSITIONS])
+def test_python_dependencies_go_through_uv(name: str) -> None:
+    """A host.patch cannot hold a Python dependency edit.
+
+    create-app writes uv.lock with the package versions of that day, so a uv.lock hunk
+    would not apply later. A pyproject.toml hunk alone fails `uv sync --locked`. The guide's
+    `uv add` command goes in `[[dependencies]]`, which updates both files.
+    """
+    edited = {"pyproject.toml", "uv.lock"} & set(patched_files(name))
+    assert not edited, f"{name}: host.patch edits {sorted(edited)}; use [[dependencies]]"
+    for step in fixture(name).get("dependencies", []):
+        assert step["run"].startswith("uv "), f"{name}: {step['run']!r} is not a uv command"
+
+
+def test_runner_installs_with_the_locked_uv_sync() -> None:
+    source = (FIXTURES / "run_install.py").read_text()
+    assert '"uv sync -q --locked --extra dev"' in source
+    assert "pip install" not in source
 
 
 @pytest.mark.parametrize("recipe", READY)

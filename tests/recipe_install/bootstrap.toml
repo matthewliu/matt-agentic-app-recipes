@@ -3,7 +3,7 @@
 #
 # This Expo-only template uses /api/me and includes the customer phone sign-in hooks.
 repository = "matthewliu/matt-agentic-app-bootstrap"
-sha = "7896a1386cd28ec9002a516e0aa56485dba7446d"
+sha = "93ed18a3835f1e2ba3564412b7ce8b8dfbc67511"
 
 # The fixtures expect these exact create-app inputs. The patches contain the slug.
 slug = "recipe-base"

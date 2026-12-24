@@ -327,7 +327,7 @@ Install only the recipes you choose and any prerequisites listed in their guides
 
 1. Open the existing app in the coding agent. Give the agent this catalog's URL, the recipe ID, and the feature you want.
 2. Ask the agent to read the recipe guide at a specific catalog Git commit. It checks the app layout and shows new files, shared file edits, dependencies, settings, and any migration.
-3. Apply the recipe on an app branch. Use the guide's shared file edits as instructions and preserve your app's own changes. Run the recipe checks and the affected app tests.
+3. Apply the recipe on an app branch. Use the guide's shared file edits as instructions and preserve your app's own changes. Run the recipe checks and the affected app tests. Commit `pyproject.toml` with `uv.lock`, and `package.json` with `pnpm-lock.yaml`. The app's Docker build and CI install from the lockfiles and stop when a lockfile does not match.
 4. Record the recipe ID, version, catalog commit, and affected paths in the app's `.recipes/installed.json`. Use the format below. Review the diff before adding secrets or enabling a provider.
 
 The catalog is build-time material. The app uses its own source, dependencies, and services at runtime. Put secret values in the server's gitignored environment file or hosting settings.
@@ -368,6 +368,16 @@ A later recipe can change a file that an earlier recipe recorded. For example, e
 To update, ask the agent to compare the pinned recipe with the version you want. Check recorded hashes and inspect any overlapping edits before writing. If a file conflicts, the agent reports the overlap and leaves the file intact until the maintainer chooses how to resolve it. A repeat install at the same version with matching files requires no change. If a recorded file is missing or has changed, inspect it before continuing.
 
 A Git revert can undo the app's source change. If the recipe has run a migration or changed external service state, first review the recipe's rollback section.
+
+## Report a problem
+
+Open a GitHub issue in this repository. Include these items:
+
+- The recipe ID and version.
+- The error text.
+- The catalog commit. Run `git rev-parse --short HEAD` in your catalog checkout to get it.
+
+Do not open a pull request. This repository is a copy of a private repository, and the next sync replaces changes made here. Do not put keys or `.env` values in an issue.
 
 ## Compatibility
 

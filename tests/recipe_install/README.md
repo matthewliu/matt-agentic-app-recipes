@@ -15,7 +15,7 @@ The pinned Bootstrap generates one Expo app in `client/` for web, iOS, and Andro
 1. It checks out Bootstrap at the commit in `bootstrap.toml` and installs the Bootstrap CLI.
 2. It runs `agentic-app-bootstrap create-app recipe-base --no-github --no-deploy`.
 3. For each prerequisite and then the recipe, it copies `recipes/<recipe>/overlay/`, applies the named copies in `install.toml`, applies the migration rule below to the overlay and copied migrations, and applies `host.patch`.
-4. It installs the Python app with `uv` and `pip`.
+4. It runs each `[[dependencies]]` command from `install.toml`, for example the guide's `uv add`. Then it installs the Python app with `uv sync --locked --extra dev`, as the app's CI does. The app's Dockerfile also uses `--locked`. The install fails when `uv.lock` does not match `pyproject.toml`.
 5. It runs each `[[verify]]` command from `install.toml`, then the host test suite and `ruff check .`. Fixtures that need Expo checks list the client checks and web export in `[[verify]]`.
 6. For a recipe that ships migrations, it reads the Alembic head of the generated host before the install. It requires exactly one head before the install and one head after it. Then it runs the app migrate command, `alembic check`, a downgrade to the pre-install host head, and the migrate command again against a disposable Postgres 16 database.
 
@@ -33,7 +33,8 @@ On the pinned Expo host the head is `004`, so `lifecycle-email@expo` proves the 
 ## How a fixture shows guide gaps
 
 - `host.patch` holds every hand edit to a host-owned file. `MANUAL_STEPS.md` lists each edited file, the guide text that asks for it, and each gap.
-- In `install.toml`, `guide` is the command as the guide writes it, and `run` is the command that the job runs. When the two differ, `gap` says why.
+- In `install.toml`, `guide` is the command as the guide writes it, and `run` is the command that the job runs. When the two differ, `gap` says why. This applies to `[[dependencies]]` and `[[verify]]`.
+- `host.patch` never edits `pyproject.toml` or `uv.lock`. `create-app` writes `uv.lock` with the package versions of that day, so a patch to it does not apply later. Put the guide's `uv add` command in `[[dependencies]]`.
 - `[[not_run]]` lists guide checks that the job cannot run, with the reason.
 - `tests/test_recipe_install_fixtures.py` fails if a patched file is not in `MANUAL_STEPS.md`, if a changed command has no gap note, or if a recipe has neither a fixture nor a pending entry.
 
@@ -41,7 +42,7 @@ A passing job shows that the recorded install works. It does not show that the g
 
 ## Run one recipe locally
 
-Use a Bootstrap checkout at the pinned commit with its CLI installed. Docker must run for the recipe check scripts.
+Use a Bootstrap checkout at the pinned commit. Run `uv sync --locked` in it to install the CLI. The runner needs uv 0.13.0 or newer, pnpm 10, and Node.js. Docker must run for the recipe check scripts.
 
 ```sh
 python tests/recipe_install/run_install.py lifecycle-email@expo \

@@ -1,6 +1,8 @@
 # Customer auth
 
-Recipe ID `customer-auth`, version `0.7.0-pilot`.
+Recipe ID `customer-auth`, version `0.7.1-pilot`.
+
+Version 0.7.1-pilot tells you to commit `pnpm-lock.yaml` after `pnpm install`. The app's Docker build and CI install with a frozen lockfile. The recipe code does not change.
 
 Add email-code and Google External sign-in to a Google-mode Bootstrap app. The overlay includes a sign-in and linking form for the website of the Expo Universal client. Customers can also start sign-in from the phone app. Verified methods resolve to an app-owned account UUID. The account's owner ID is `customer:<UUID>`, so it never equals a host owner ID such as `google:<sub>`. A matching contact email never joins accounts.
 
@@ -31,7 +33,7 @@ Record the catalog and app commits before edits. Record the app's Alembic head b
 
 `checks/postgres_check.py` is a catalog check, not app runtime code. Record the version, source commits, settings choices, and SHA-256 of each copied file in `.recipes/installed.json`, using the [catalog format](../../README.md#record-and-update-a-recipe). The app owns its copied source. A repeat install must compare hashes and preserve local changes. Review each overlap before upgrading.
 
-For example, an install record identifies `customer-auth` at `0.7.0-pilot`, the full catalog commit, the app commit before integration, and each owned path with its installed SHA-256 in `sha256`. To also record the catalog source hash, name the field `source_sha256`. Compute hashes from the actual files; do not copy another fixture's hashes. Keep shared edits in a separate reviewed list: middleware, auth routes, CLI key routes, main router/startup, Alembic imports, `config/app.toml`, `config/render.toml`, `.env.example`, `render.yaml`, and the client files (`client/src/app/login.tsx`, `client/src/app/(app)/home.tsx`, `client/src/analytics/page-view.ts`, and `client/src/analytics/page-view.web.ts`).
+For example, an install record identifies `customer-auth` at `0.7.1-pilot`, the full catalog commit, the app commit before integration, and each owned path with its installed SHA-256 in `sha256`. To also record the catalog source hash, name the field `source_sha256`. Compute hashes from the actual files; do not copy another fixture's hashes. Keep shared edits in a separate reviewed list: middleware, auth routes, CLI key routes, main router/startup, Alembic imports, `config/app.toml`, `config/render.toml`, `.env.example`, `render.yaml`, and the client files (`client/src/app/login.tsx`, `client/src/app/(app)/home.tsx`, `client/src/analytics/page-view.ts`, and `client/src/analytics/page-view.web.ts`).
 
 If the app already has a screen at `client/src/app/(app)/account.tsx`, do not copy the recipe's file over it, and do not copy `client/tests/customer-auth-account.test.web.tsx`. Render `CustomerAuth` in link mode on that screen instead, as the frontend section shows.
 
@@ -414,6 +416,8 @@ pnpm --filter client typecheck
 pnpm --filter client test --runInBand
 pnpm --filter client export:web
 ```
+
+If `pnpm install` changes `pnpm-lock.yaml`, commit it with the recipe. The app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when `pnpm-lock.yaml` does not match the `package.json` files.
 
 On an app that skipped step 8, leave out the `test_customer_auth_phone.py` command, and leave `app/auth/customer_mobile.py` and `tests/integration/test_customer_auth_phone.py` out of the first `ruff` command.
 

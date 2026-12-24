@@ -1,5 +1,5 @@
 {
-  "bootstrap_commit": "7896a1386cd28ec9002a516e0aa56485dba7446d",
+  "bootstrap_commit": "93ed18a3835f1e2ba3564412b7ce8b8dfbc67511",
   "answers": {
     "app_name": "recipe-host",
     "app_description": "Recipe harness host",

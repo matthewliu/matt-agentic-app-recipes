@@ -2,7 +2,8 @@
 
 The fixture for each recipe is in ``tests/recipe_install/<recipe>/``:
 
-- ``install.toml``: the host frontends, prerequisites, named copies, setup, and the checks.
+- ``install.toml``: the host frontends, prerequisites, named copies, setup, the guide's
+  dependency commands (``[[dependencies]]``), and the checks.
 - ``host.patch``: the hand edits that the guide asks for in host-owned files.
 - ``MANUAL_STEPS.md``: each hand edit, the guide text that asks for it, and the gaps.
 
@@ -96,6 +97,8 @@ def base_env() -> dict[str, str]:
     path = [part for part in env.get("PATH", "").split(os.pathsep) if "/.venv/" not in part + "/"]
     env["PATH"] = os.pathsep.join(path)
     env["SESSION_SECRET"] = secrets.token_urlsafe(48)
+    # Every uv command in the app (guide steps and the install) uses the same Python.
+    env["UV_PYTHON"] = "3.12"
     # Keep the catalog checkout clean when its check scripts run.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
@@ -240,9 +243,20 @@ def check_composition_inputs(fixture: dict, name: str) -> None:
             owned[path] = recipe
 
 
+def dependencies(recipe: str, fixture: dict, app: Path, env: dict[str, str]) -> None:
+    """Run the guide's dependency commands, for example ``uv add``, before the install."""
+    for step in fixture.get("dependencies", []):
+        label = f"{recipe} dependency step"
+        if step["run"] != step["guide"]:
+            label += " (changed from the guide: see gap note)"
+        run(label, step["run"], cwd=app, env=env)
+
+
 def setup(app: Path, setups: set[str], env: dict[str, str]) -> None:
-    run("Create the Python environment", "uv venv -q --python 3.12 --seed .venv", cwd=app, env=env)
-    run("Install the app", '.venv/bin/pip install -q -e ".[dev]"', cwd=app, env=env)
+    # The app's CI and Dockerfile install with `uv sync --locked`. It stops when uv.lock
+    # does not match pyproject.toml, so a recipe that changes a Python dependency
+    # without updating uv.lock fails here, as its deploy would.
+    run("Install the app", "uv sync -q --locked --extra dev", cwd=app, env=env)
     if "frontend" in setups:
         run("Install the web app", "pnpm install --no-frozen-lockfile", cwd=app, env=env)
     if "mobile" in setups:
@@ -357,6 +371,8 @@ def main() -> int:
                 apply_host_patch(name, app, env)
         if composed:
             apply_host_patch(args.recipe, app, env)
+        for name in order:
+            dependencies(name, load(name), app, env)
         setup(app, setups, env)
         checks_for = [args.recipe] if composed else order
         for name in checks_for:

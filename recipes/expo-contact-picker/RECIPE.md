@@ -1,6 +1,8 @@
 # Expo contact picker
 
-Recipe ID `expo-contact-picker`, version `0.3.0` (approved pilot, native acceptance pending).
+Recipe ID `expo-contact-picker`, version `0.3.1` (approved pilot, native acceptance pending).
+
+Version 0.3.1 tells you to commit `pnpm-lock.yaml` after `pnpm install`. The app's Docker build and CI install with a frozen lockfile. The recipe code does not change.
 
 Let a person choose one phone number or email in the iOS system picker, review it in the app, and confirm it. A small local Expo module returns only the available name and chosen method. Android and the web use manual entry: the person types the value. All platforms keep manual entry and cancellation available. The screen receives the choice only after confirmation and decides what app action, if any, follows.
 
@@ -101,6 +103,8 @@ pnpm --filter client test --runInBand
 pnpm --filter client export:web
 grep -rl "Choose a contact method" client/dist/_expo/static/js/web
 ```
+
+If `pnpm install` changes `pnpm-lock.yaml`, commit it with the recipe. The app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when `pnpm-lock.yaml` does not match the `package.json` files.
 
 The last command prints the web chunk of the Contacts screen. The tests cover one-method payloads, extra-field removal, malformed data, missing binaries, cancellation during import and selection, repeated requests, errors, manual validation, and the screen fallback on iOS and Android. The web build uses the same manual-entry branch as Android. The tests do not compile Swift or open native dialogs. Manual validation checks syntax only. Extensions, local-number rules, normalization and deliverability stay app decisions.
 

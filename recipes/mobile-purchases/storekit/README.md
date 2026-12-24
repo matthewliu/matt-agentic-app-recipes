@@ -1,6 +1,6 @@
 # Xcode StoreKit purchase profile
 
-Profile version `0.2.0-xcode`
+Profile version `0.2.1-xcode`. Version 0.2.1-xcode tells you to commit `pnpm-lock.yaml` after `pnpm install`. The profile code does not change.
 
 Use this profile to test a subscription in the iOS build of a Bootstrap Expo app with Xcode StoreKit Testing. The phone opens the native purchase sheet and sends the signed transaction to FastAPI. FastAPI verifies it against a pinned public test certificate, binds it to the signed-in person, and saves the latest verified state in Postgres.
 
@@ -186,6 +186,8 @@ grep -rl "Purchases are in the phone app" client/dist/_expo/static/js/web
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check .
 ```
+
+If `pnpm install` changes `pnpm-lock.yaml`, commit it with the profile. The app's Docker build and CI run `pnpm install --frozen-lockfile`, and they stop when `pnpm-lock.yaml` does not match the `package.json` files.
 
 The tests use throwaway signing keys, the real Bootstrap native sign-in, and in-process HTTP. They do not compile Swift or open the purchase sheet.
 
