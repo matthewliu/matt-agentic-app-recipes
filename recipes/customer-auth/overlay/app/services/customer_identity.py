@@ -1,4 +1,8 @@
-"""Customer enrollment, provider proof, account mapping, and session storage."""
+"""The customer account core: accounts, linked methods, sessions, and rate limits.
+
+Each sign-in method is a module in `app/customer_methods/`. This module knows no
+provider. It imports a method module only to build the runtime from the config.
+"""
 
 import asyncio
 import hashlib
@@ -12,13 +16,12 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import ClassVar, Protocol
 
-import httpx2
-from authlib.integrations.starlette_client import OAuth
 from pydantic import SecretStr
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import FileConfigSettings, auth_settings
 from app.db.customer_models import (
@@ -33,12 +36,40 @@ from app.db.models import UserProfile
 
 class CustomerSettings(FileConfigSettings):
     config_section: ClassVar[str] = "customer_auth"
-    env_fields: ClassVar[frozenset[str]] = frozenset({"customer_auth_pepper"})
+    env_fields: ClassVar[frozenset[str]] = frozenset(
+        {
+            "customer_auth_pepper",
+            "twilio_api_key_sid",
+            "twilio_api_key_secret",
+            "apple_private_key",
+        }
+    )
     mode: str = ""
     origin: str = ""
+    methods: list[str] = ["email", "google"]
     allowed_email: str | None = None
     allowed_google_subject: str | None = None
+    allowed_apple_subject: str | None = None
+    allowed_phone_number: str | None = None
+    # Days between a deletion request and permanent deletion. 0 deletes at once.
+    deletion_grace_days: int = 30
+    # Two-letter country codes that can get a text.
+    sms_countries: list[str] = ["US", "CA"]
+    sms_verify_service_sid: str = ""
+    # Texts sent in one UTC day.
+    sms_daily_per_number: int = 5
+    sms_daily_per_ip: int = 20
+    sms_daily_global: int = 200
+    apple_team_id: str = ""
+    apple_key_id: str = ""
+    # The website's client ID. Empty turns the website's Apple button off.
+    apple_services_id: str = ""
+    # The iOS app's client ID. Empty turns the native Apple button off.
+    apple_bundle_id: str = ""
     customer_auth_pepper: SecretStr = SecretStr("")
+    twilio_api_key_sid: str = ""
+    twilio_api_key_secret: SecretStr = SecretStr("")
+    apple_private_key: SecretStr = SecretStr("")
 
 
 customer_settings = CustomerSettings()
@@ -46,6 +77,17 @@ customer_settings = CustomerSettings()
 
 GOOGLE_ISSUER = "https://accounts.google.com"
 EMAIL_ISSUER = "email-code"
+APPLE_ISSUER = "https://appleid.apple.com"
+PHONE_ISSUER = "phone"
+METHOD_BY_ISSUER = {
+    EMAIL_ISSUER: "email",
+    GOOGLE_ISSUER: "google",
+    APPLE_ISSUER: "apple",
+    PHONE_ISSUER: "sms",
+}
+METHODS = frozenset(METHOD_BY_ISSUER.values())
+ACTIVE = "active"
+PENDING_DELETION = "pending_deletion"
 # Every customer account's owner ID is `customer:<account id>`. Host users have
 # `google:<sub>`. API routes key data by owner ID, so the two never share data.
 CUSTOMER_OWNER_PREFIX = "customer:"
@@ -64,9 +106,18 @@ def _customer_owned(account):
     if account is not None and not account.owner_id.startswith(CUSTOMER_OWNER_PREFIX):
         raise AccountUpgradeRequired("customer account from before 0.6.0-pilot")
     return account
+
+
+class AccountPendingDeletion(LookupError):
+    """The customer asked to delete this account. Only a restore opens it again."""
+
+
 CODE_TTL = 600
 FRESH_SECONDS = 300
 SESSION_TTL = 8 * 60 * 60
+RESTORE_TTL = 600
+DAY = 24 * 60 * 60
+MAX_GRACE_DAYS = 365
 
 
 def digest(value: str) -> str:
@@ -99,6 +150,14 @@ class VerifiedRegistration:
     recipient_ref: str
 
 
+@dataclass(frozen=True)
+class DeletedAccount:
+    """The account that an `on_delete` callback cleans up after."""
+
+    account_id: str
+    owner_id: str
+
+
 @dataclass
 class RecordingEmailSender:
     messages: list[dict] = field(default_factory=list)
@@ -107,60 +166,11 @@ class RecordingEmailSender:
         self.messages.append({"recipient": recipient, "code": code, "intent_id": intent_id})
 
 
-class GoogleExternal:
-    """Authlib OIDC verification with an optional in-process test transport."""
+class MethodProvider:
+    """A sign-in method's provider client. `synthetic` is True for a test double."""
 
-    def __init__(
-        self, client_id: str, client_secret: str, transport: httpx2.MockTransport | None = None
-    ):
-        if not client_id.strip() or not client_secret.strip():
-            raise ValueError("Google client settings are required")
-        if transport is not None and not isinstance(transport, httpx2.MockTransport):
-            raise ValueError("Only an in-process mock transport can override Google HTTPS")
-        self.synthetic = transport is not None
-        self.client_id = client_id
-        self.client = OAuth().register(
-            name="customer_google",
-            client_id=client_id,
-            client_secret=client_secret,
-            server_metadata_url=f"{GOOGLE_ISSUER}/.well-known/openid-configuration",
-            client_kwargs={
-                "scope": "openid email",
-                "code_challenge_method": "S256",
-                "timeout": 10,
-                "follow_redirects": False,
-                "trust_env": False,
-                **({"transport": transport} if transport is not None else {}),
-            },
-        )
-
-    async def start(self, request, callback: str, intent_id: str):
-        return await self.client.authorize_redirect(
-            request,
-            callback,
-            state=intent_id,
-            prompt="select_account",
-        )
-
-    async def proof(self, request) -> tuple[str, str]:
-        token = await self.client.authorize_access_token(
-            request,
-            claims_options={
-                "iss": {"essential": True, "values": [GOOGLE_ISSUER, "accounts.google.com"]},
-                "aud": {"essential": True, "value": self.client_id},
-            },
-        )
-        claims = token.get("userinfo", {})
-        sub = claims.get("sub")
-        if (
-            claims.get("iss") not in {GOOGLE_ISSUER, "accounts.google.com"}
-            or claims.get("aud") not in (self.client_id, [self.client_id])
-            or not isinstance(sub, str)
-            or not 1 <= len(sub) <= 255
-            or claims.get("email_verified") is not True
-        ):
-            raise ValueError("invalid proof")
-        return sub, normalized_email(claims.get("email", ""))
+    kind: ClassVar[str]
+    synthetic: bool = False
 
 
 @dataclass
@@ -168,13 +178,25 @@ class CustomerRuntime:
     origin: str
     pepper: bytes
     sender: CodeSender
-    google: GoogleExternal
+    google: MethodProvider | None = None
     clock: object = time.time
     mode: str = "synthetic"
     allowed_email: str | None = None
     allowed_google_subject: str | None = None
     on_registered: Callable[[VerifiedRegistration], Awaitable[None]] | None = None
     success_path: str | None = None
+    apple: MethodProvider | None = None
+    sms: MethodProvider | None = None
+    methods: frozenset[str] = frozenset({"email", "google"})
+    grace_days: int = 30
+    # The path of the account screen. Reauthentication and Apple linking return to it.
+    account_path: str = "/account"
+    # Each runs inside the transaction that deletes the account. See RECIPE.md.
+    on_delete: tuple[Callable[[AsyncSession, DeletedAccount], Awaitable[None]], ...] = ()
+    # Keep the profile row, without its values, for records that the app must keep.
+    keep_profile: bool = False
+    allowed_apple_subject: str | None = None
+    allowed_phone_number: str | None = None
 
     def __post_init__(self):
         self.validate()
@@ -186,7 +208,7 @@ class CustomerRuntime:
         if (
             len(self.pepper) < 32
             or not callable(getattr(self.sender, "send_code", None))
-            or not isinstance(self.google, GoogleExternal)
+            or not self._providers_ok()
             or p.path
             or p.query
             or p.fragment
@@ -202,10 +224,15 @@ class CustomerRuntime:
         if self.mode not in {"synthetic", "sandbox", "public"}:
             raise ValueError("Invalid customer mode")
         if self.mode == "synthetic" and (
-            not isinstance(self.sender, RecordingEmailSender) or not self.google.synthetic
+            not isinstance(self.sender, RecordingEmailSender)
+            or not all(provider.synthetic for provider in self._providers())
         ):
-            raise ValueError("Synthetic mode requires recording sender and mock Google")
-        if self.mode != "synthetic" and not self.google.synthetic and p.scheme != "https":
+            raise ValueError("Synthetic mode requires a recording sender and test providers")
+        if (
+            self.mode != "synthetic"
+            and p.scheme != "https"
+            and not all(provider.synthetic for provider in self._providers())
+        ):
             raise ValueError("Live modes require HTTPS")
         if self.mode == "sandbox" and (
             not self.allowed_email
@@ -216,6 +243,10 @@ class CustomerRuntime:
             or not self.allowed_google_subject.isprintable()
         ):
             raise ValueError("Sandbox requires one approved email and Google subject")
+        if not 0 <= self.grace_days <= MAX_GRACE_DAYS:
+            raise ValueError("The deletion grace period must be 0 to 365 days")
+        if not re.fullmatch(r"/[A-Za-z0-9_-][A-Za-z0-9/_-]*", self.account_path):
+            raise ValueError("Account path must be a local app path")
         if self.success_path is not None and (
             not self.success_path.startswith("/")
             or self.success_path.startswith("//")
@@ -226,9 +257,37 @@ class CustomerRuntime:
         ):
             raise ValueError("Success path must be a local app path")
 
+    def _providers(self) -> list[MethodProvider]:
+        return [
+            provider for provider in (self.google, self.apple, self.sms) if provider is not None
+        ]
+
+    def _providers_ok(self) -> bool:
+        """Every enabled method is known, and its provider is of the right kind."""
+        slots = {"google": self.google, "apple": self.apple, "sms": self.sms}
+        return (
+            bool(self.methods)
+            and self.methods <= METHODS
+            and all(slots[method] is not None for method in self.methods if method in slots)
+            and all(
+                isinstance(provider, MethodProvider) and provider.kind == method
+                for method, provider in slots.items()
+                if provider is not None
+            )
+        )
+
     @classmethod
-    def from_config(cls, *, sender: CodeSender, on_registered=None, success_path="/"):
+    def from_config(
+        cls, *, sender: CodeSender, on_registered=None, success_path="/",
+        account_path="/account", on_delete=(), keep_profile=False,
+    ):
+        # Imported here: the method modules import this module.
+        from app.customer_methods.apple import AppleProvider
+        from app.customer_methods.google import GoogleExternal
+        from app.customer_methods.sms import SmsProvider
+
         config = customer_settings
+        methods = frozenset(config.methods)
         if config.mode not in {"sandbox", "public"}:
             raise ValueError("Select sandbox or public explicitly")
         return cls(
@@ -237,7 +296,22 @@ class CustomerRuntime:
             sender=sender,
             google=GoogleExternal(
                 auth_settings.google_client_id, auth_settings.google_client_secret
-            ),
+            )
+            if "google" in methods
+            else None,
+            # Kept while Apple credentials exist, also with the method turned off:
+            # permanent deletion must still revoke stored Apple tokens.
+            apple=AppleProvider.from_config(config)
+            if "apple" in methods or config.apple_private_key.get_secret_value()
+            else None,
+            sms=SmsProvider.from_config(config) if "sms" in methods else None,
+            methods=methods,
+            grace_days=config.deletion_grace_days,
+            account_path=account_path,
+            on_delete=tuple(on_delete),
+            keep_profile=keep_profile,
+            allowed_apple_subject=config.allowed_apple_subject,
+            allowed_phone_number=config.allowed_phone_number,
             mode=config.mode,
             allowed_email=config.allowed_email,
             allowed_google_subject=config.allowed_google_subject,
@@ -245,12 +319,33 @@ class CustomerRuntime:
             success_path=success_path,
         )
 
+    def offers(self, method: str | None, *, phone_app: bool = False) -> bool:
+        """Whether a customer can use this method now, on the website or in the phone app.
+
+        Apple has its own client ID, and so its own switch, for each of the two.
+        """
+        if method not in self.methods:
+            return False
+        if method != "apple":
+            return True
+        return bool(self.apple.bundle_id if phone_app else self.apple.services_id)
+
     def permits_email(self, email):
         return self.mode != "sandbox" or email == self.allowed_email
 
     def permits_google(self, subject, email):
         return self.permits_email(email) and (
             self.mode != "sandbox" or subject == self.allowed_google_subject
+        )
+
+    def permits_apple(self, subject):
+        return self.mode != "sandbox" or (
+            bool(self.allowed_apple_subject) and subject == self.allowed_apple_subject
+        )
+
+    def permits_phone(self, number):
+        return self.mode != "sandbox" or (
+            bool(self.allowed_phone_number) and number == self.allowed_phone_number
         )
 
     async def notify_registered(self, event):
@@ -265,6 +360,22 @@ class CustomerRuntime:
 
     def mac(self, value: str):
         return hmac.new(self.pepper, value.encode(), hashlib.sha256).hexdigest()
+
+
+async def count_rate(db, key: str, step: int, *, expires_at: int) -> int:
+    """Add `step` to a counter row, which this call creates if needed. Return the new count."""
+    insert = pg_insert if db.bind.dialect.name == "postgresql" else sqlite_insert
+    await db.execute(
+        insert(CustomerRate)
+        .values(key=key, count=0, expires_at=expires_at)
+        .on_conflict_do_nothing(index_elements=["key"])
+    )
+    return await db.scalar(
+        update(CustomerRate)
+        .where(CustomerRate.key == key)
+        .values(count=CustomerRate.count + step)
+        .returning(CustomerRate.count)
+    )
 
 
 async def allow_attempt(
@@ -298,21 +409,10 @@ async def allow_attempt(
         .with_for_update(skip_locked=True)
     )
     await db.execute(delete(CustomerRate).where(CustomerRate.key.in_(expired)))
-    insert = pg_insert if db.bind.dialect.name == "postgresql" else sqlite_insert
 
     async def add(dimension: str, step: int = 1) -> int:
         key = runtime.mac(f"{window}:{dimension}")
-        await db.execute(
-            insert(CustomerRate)
-            .values(key=key, count=0, expires_at=(window + 1) * CODE_TTL)
-            .on_conflict_do_nothing(index_elements=["key"])
-        )
-        return await db.scalar(
-            update(CustomerRate)
-            .where(CustomerRate.key == key)
-            .values(count=CustomerRate.count + step)
-            .returning(CustomerRate.count)
-        )
+        return await count_rate(db, key, step, expires_at=(window + 1) * CODE_TTL)
 
     allowed = await add("global") <= 100
     if allowed:
@@ -347,7 +447,8 @@ async def account_for_owner(db, owner_id: str, *, email: str | None = None) -> P
     maps to the customer account that the Google identity `<sub>` signs in to. With
     `email`, a missing account is created and bound to that identity. The account's
     owner ID is always `customer:<id>`, never the host owner ID. An account from
-    before 0.6.0-pilot raises AccountUpgradeRequired, a subclass of LookupError.
+    before 0.6.0-pilot raises AccountUpgradeRequired, and an account that waits for
+    deletion raises AccountPendingDeletion. Both are subclasses of LookupError.
     """
     account = None
     if owner_id.startswith(CUSTOMER_OWNER_PREFIX):
@@ -368,7 +469,9 @@ async def account_for_owner(db, owner_id: str, *, email: str | None = None) -> P
                 account = await _google_account(db, subject)
     if account is None:
         raise LookupError("no customer account for this owner")
-    return _customer_owned(account)
+    if _customer_owned(account).status != ACTIVE:
+        raise AccountPendingDeletion("the customer asked to delete this account")
+    return account
 
 
 async def _google_account(db, subject):
@@ -382,8 +485,11 @@ async def resolve_identity(db, issuer, subject, contact, *, purpose, target):
     return account
 
 
-async def _resolve(db, issuer, subject, contact, *, purpose, target):
+async def _resolve(db, issuer, subject, contact, *, purpose, target, private_relay=False):
     """Return (account or None, whether this call created the account).
+
+    A sign-in can return an account that waits for deletion. The caller then
+    offers a restore, never a session.
 
     Raise AccountUpgradeRequired before any write when the account is from
     before 0.6.0-pilot.
@@ -394,6 +500,7 @@ async def _resolve(db, issuer, subject, contact, *, purpose, target):
             return None, False
         account = _customer_owned(await db.get(PersonalAccount, identity.account_id))
         identity.contact_email = contact
+        identity.private_relay = private_relay
         return account, False
     if purpose == "reauth":
         # Reauthentication proves a method that the account already has.
@@ -405,14 +512,20 @@ async def _resolve(db, issuer, subject, contact, *, purpose, target):
         account, created = await _new_account(db), True
     db.add(
         CustomerIdentity(
-            issuer=issuer, subject=subject, account_id=account.id, contact_email=contact
+            issuer=issuer,
+            subject=subject,
+            account_id=account.id,
+            contact_email=contact,
+            private_relay=private_relay,
         )
     )
     await db.flush()
     return account, created
 
 
-async def complete_identity(db, config, issuer, subject, contact, *, purpose, target):
+async def complete_identity(
+    db, config, issuer, subject, contact, *, purpose, target, private_relay=False
+):
     """Commit receipt only for a genuinely new owner; delivery follows the transaction.
 
     Only a sign-in that creates the account in this transaction is a registration.
@@ -421,7 +534,7 @@ async def complete_identity(db, config, issuer, subject, contact, *, purpose, ta
     earlier for linking does not.
     """
     account, created = await _resolve(
-        db, issuer, subject, contact, purpose=purpose, target=target
+        db, issuer, subject, contact, purpose=purpose, target=target, private_relay=private_relay
     )
     event = None
     if account and created and purpose == "signin":
@@ -451,6 +564,7 @@ async def verified_contact(db, account_id, *, app_verified=False):
         select(CustomerIdentity.contact_email)
         .where(
             CustomerIdentity.account_id == account_id,
+            CustomerIdentity.contact_email.is_not(None),
             *([CustomerIdentity.issuer == EMAIL_ISSUER] if app_verified else []),
         )
         .order_by(CustomerIdentity.issuer, CustomerIdentity.subject)
@@ -458,15 +572,83 @@ async def verified_contact(db, account_id, *, app_verified=False):
     )
 
 
+def masked_email(contact: str | None) -> str:
+    """Enough of an address for its owner to know it, and not enough for another person."""
+    name, _, domain = (contact or "").partition("@")
+    return f"{name[:1]}…@{domain}" if domain else ""
+
+
+async def account_admitted(db, config, account_id) -> bool:
+    """Whether the mode admits this account. An account with no usable method is refused."""
+    contact = await verified_contact(db, account_id)
+    if contact and config.permits_email(contact):
+        return True
+    if config.mode != "sandbox" or not config.allowed_apple_subject:
+        return False
+    # In sandbox mode, the approved Apple account can have a private relay address.
+    identity = await db.get(CustomerIdentity, (APPLE_ISSUER, config.allowed_apple_subject))
+    return identity is not None and identity.account_id == account_id
+
+
+async def linked_identities(db, account_id) -> list[CustomerIdentity]:
+    return list(
+        await db.scalars(
+            select(CustomerIdentity)
+            .where(CustomerIdentity.account_id == account_id)
+            .order_by(CustomerIdentity.issuer, CustomerIdentity.subject)
+        )
+    )
+
+
+async def proof_methods(db, account_id) -> set[str]:
+    """The methods whose fresh sign-in proves the owner.
+
+    A text code does not count while the account has another method, because a
+    phone company can give the number to another person.
+    """
+    linked = {METHOD_BY_ISSUER[i.issuer] for i in await linked_identities(db, account_id)}
+    return (linked - {"sms"}) or linked
+
+
+async def has_owner_proof(db, config, session: CustomerSession) -> bool:
+    """True when this browser session is a fresh sign-in with an enabled method that counts."""
+    return (
+        0 <= config.now() - session.authenticated_at <= FRESH_SECONDS
+        and config.offers(session.method)
+        and session.method in await proof_methods(db, session.account_id)
+    )
+
+
+async def live_session(db, token: str, now: int, *, purpose: str = "session"):
+    # Read the row again when this transaction already has it: a restore calls this twice.
+    session = await db.get(CustomerSession, digest(token), populate_existing=True)
+    if (
+        not session
+        or session.revoked
+        or session.expires_at <= now
+        or session.purpose != purpose
+    ):
+        return None
+    return session
+
+
 async def session_account(db, token: str, now: int):
-    session = await db.get(CustomerSession, digest(token))
-    if not session or session.revoked or session.expires_at <= now:
+    """The (account, session) of a browser session, or None. Never an account in deletion."""
+    session = await live_session(db, token, now)
+    if session is None:
         return None
     account = await db.get(PersonalAccount, session.account_id)
-    return account, session.authenticated_at
+    # Permanent deletion can commit between the two reads.
+    if account is None or account.status != ACTIVE:
+        return None
+    return account, session
 
 
-async def issue_session(db, account_id: str, now: int, old_token: str | None):
+async def issue_session(
+    db, account_id: str, now: int, old_token: str | None, *,
+    method: str | None = None, purpose: str = "session", ttl: int = SESSION_TTL,
+    authenticated_at: int | None = None,
+):
     if old_token:
         await db.execute(
             update(CustomerSession)
@@ -478,8 +660,10 @@ async def issue_session(db, account_id: str, now: int, old_token: str | None):
         CustomerSession(
             token_hash=digest(token),
             account_id=account_id,
-            authenticated_at=now,
-            expires_at=now + SESSION_TTL,
+            authenticated_at=now if authenticated_at is None else authenticated_at,
+            expires_at=now + ttl,
+            method=method,
+            purpose=purpose,
         )
     )
     await db.flush()

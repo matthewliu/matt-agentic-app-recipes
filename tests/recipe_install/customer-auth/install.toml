@@ -4,6 +4,10 @@ prerequisites = []
 setup = []
 migrations = true
 
+[[dependencies]]
+guide = "uv add phonenumberslite==9.0.46"
+run = "uv add phonenumberslite==9.0.46"
+
 [[verify]]
 guide = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_recipe.py"
 run = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_recipe.py"
@@ -13,12 +17,16 @@ guide = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_phon
 run = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_phone.py"
 
 [[verify]]
+guide = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_methods.py"
+run = ".venv/bin/python -m pytest -q tests/integration/test_customer_auth_methods.py"
+
+[[verify]]
 guide = ".venv/bin/python -m pytest -q tests/"
 run = ".venv/bin/python -m pytest -q tests/"
 
 [[verify]]
-guide = ".venv/bin/ruff check app/auth/customer.py app/auth/customer_mobile.py app/services/customer_identity.py app/routes/customer_auth.py app/db/customer_models.py app/db/migrations/versions/recipe_customer*.py tests/integration/test_customer_auth_recipe.py tests/integration/test_customer_auth_phone.py"
-run = ".venv/bin/ruff check app/auth/customer.py app/auth/customer_mobile.py app/services/customer_identity.py app/routes/customer_auth.py app/db/customer_models.py app/db/migrations/versions/recipe_customer*.py tests/integration/test_customer_auth_recipe.py tests/integration/test_customer_auth_phone.py"
+guide = ".venv/bin/ruff check app/auth/customer.py app/auth/customer_mobile.py app/customer_methods app/services/customer_identity.py app/services/customer_deletion.py app/routes/customer_auth.py app/routes/customer_account.py app/cli/commands/customers.py app/db/customer_models.py app/db/migrations/versions/recipe_customer*.py tests/customer_fakes.py tests/integration/test_customer_auth_recipe.py tests/integration/test_customer_auth_phone.py tests/integration/test_customer_auth_methods.py"
+run = ".venv/bin/ruff check app/auth/customer.py app/auth/customer_mobile.py app/customer_methods app/services/customer_identity.py app/services/customer_deletion.py app/routes/customer_auth.py app/routes/customer_account.py app/cli/commands/customers.py app/db/customer_models.py app/db/migrations/versions/recipe_customer*.py tests/customer_fakes.py tests/integration/test_customer_auth_recipe.py tests/integration/test_customer_auth_phone.py tests/integration/test_customer_auth_methods.py"
 
 [[verify]]
 guide = "pnpm install --no-frozen-lockfile"

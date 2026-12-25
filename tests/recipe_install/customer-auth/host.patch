@@ -1,8 +1,9 @@
 diff --git a/app/auth/middleware.py b/app/auth/middleware.py
-index e418ab3..4f311ed 100644
+index 3a7ec05..a51d356 100644
 --- a/app/auth/middleware.py
 +++ b/app/auth/middleware.py
-@@ -43,7 +43,7 @@ from fastapi import Depends, HTTPException, Request
+@@ -42,9 +42,9 @@ from urllib.parse import urlsplit
+ from fastapi import Depends, HTTPException, Request
  from sqlalchemy.ext.asyncio import AsyncSession
 
  from app import telemetry
@@ -11,7 +12,9 @@ index e418ab3..4f311ed 100644
  from app.config import auth_settings
  from app.config_files import is_hosted
  from app.db.engine import get_db
-@@ -374,6 +374,8 @@ async def validate_token(request: Request, db: AsyncSession = Depends(get_db)) -
+
+@@ -376,8 +376,10 @@ async def validate_token(request: Request, db: AsyncSession = Depends(get_db)) -
+     """Authenticate a protected request. Returns claims; `sub` is the user ID.
 
      The database session opens a connection only when a key is looked up.
      """
@@ -20,11 +23,56 @@ index e418ab3..4f311ed 100644
      require_configured()
      authorization = request.headers.get("authorization")
      if authorization is not None:
+         # The native app's credential (app/auth/mobile.py): only routes that opt in.
+diff --git a/app/auth/mobile.py b/app/auth/mobile.py
+index 9185bd1..2a35dea 100644
+--- a/app/auth/mobile.py
++++ b/app/auth/mobile.py
+@@ -105,8 +105,12 @@ REDIRECT_PATTERN = re.compile(r"[a-z][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*){2,}://oa
+ NATIVE_APP_OPERATIONS = frozenset(
+     {
+         "app.routes.me:get_me",
+         "app.routes.me:update_me",
++        # customer-auth: the account screen and account deletion.
++        "app.routes.customer_account:get_account",
++        "app.routes.customer_account:start_deletion",
++        "app.routes.customer_account:confirm_deletion",
+     }
+ )
+
+
+diff --git a/app/cli/main.py b/app/cli/main.py
+index afa9bc1..be5da51 100644
+--- a/app/cli/main.py
++++ b/app/cli/main.py
+@@ -14,8 +14,9 @@ from __future__ import annotations
+ import typer
+
+ from app.cli import agent_context, output
+ from app.cli.commands import auth as auth_cmd
++from app.cli.commands import customers as customers_cmd
+ from app.cli.commands import example as example_cmd
+ from app.cli.commands import me as me_cmd
+
+
+@@ -31,8 +32,10 @@ app = typer.Typer(
+ # `agent-context --json` via Typer introspection.
+ app.add_typer(example_cmd.app, name="example")
+ # Typed commands for the app's own API, backed by app/cli/operations.py.
+ app.add_typer(me_cmd.app, name="me")
++# customer-auth: find an account, and set or remove its legal hold.
++app.add_typer(customers_cmd.app, name="customers")
+ # Browser sign-in: `login` saves a key and a config file, so data commands
+ # and the MCP server need no env vars. `keys` lists and revokes your keys.
+ app.command("login")(auth_cmd.login)
+ app.command("logout")(auth_cmd.logout)
 diff --git a/app/db/migrations/env.py b/app/db/migrations/env.py
-index d2e8e5f..96973b2 100644
+index 4c60363..fed4b00 100644
 --- a/app/db/migrations/env.py
 +++ b/app/db/migrations/env.py
-@@ -11,5 +11,6 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
+@@ -9,9 +9,10 @@ from sqlalchemy import pool
+ from sqlalchemy.ext.asyncio import async_engine_from_config
+
  from app.config import settings
 
 -# Import all models so Alembic can detect them
@@ -32,11 +80,14 @@ index d2e8e5f..96973b2 100644
 +from app.db import customer_models  # noqa: F401
  from app.db.models import Base
 
+ config = context.config
+
 diff --git a/app/main.py b/app/main.py
-index fac06c4..b757620 100644
+index fac06c4..94d744a 100644
 --- a/app/main.py
 +++ b/app/main.py
-@@ -10,12 +10,22 @@ from starlette.middleware.sessions import SessionMiddleware
+@@ -9,14 +9,26 @@ from starlette.middleware.sessions import SessionMiddleware
+
 
  from app import web_client
  from app.analytics import delivery
@@ -51,19 +102,24 @@ index fac06c4..b757620 100644
 +    auth,
 +    cli_login,
 +    cli_pages,
++    customer_account,
 +    customer_auth,
 +    health,
 +    llms_txt,
 +    me,
 +    mobile_auth,
 +)
++from app.services import customer_deletion
 
 
  @asynccontextmanager
-@@ -27,6 +37,13 @@ async def lifespan(app: FastAPI):
+ async def lifespan(app: FastAPI):
+@@ -26,9 +38,17 @@ async def lifespan(app: FastAPI):
+         from app.db.models import Base
 
          async with engine.begin() as conn:
              await conn.run_sync(Base.metadata.create_all)
+-    async with delivery(app):
 +    # customer-auth: this app has no code sender yet, so no runtime is built and
 +    # every customer route returns 503 customer_auth_disabled. To enable it, set
 +    # [customer_auth].mode to sandbox or public and build the runtime here with
@@ -71,10 +127,14 @@ index fac06c4..b757620 100644
 +    app.state.customer_runtime = None
 +    # customer-auth: let signed-in customers confirm phone app sign-in.
 +    customer_mobile.register(app)
-     async with delivery(app):
++    # customer-auth: permanently delete the accounts whose grace period is over.
++    async with customer_deletion.worker(app), delivery(app):
          yield
      # Shutdown: dispose the engine
-@@ -69,6 +86,7 @@ app.add_middleware(RequestLoggingMiddleware)
+     await engine.dispose()
+
+@@ -68,16 +88,18 @@ app.add_middleware(RequestLoggingMiddleware)
+
  # Routers
  app.include_router(health.router)
  app.include_router(auth.router)
@@ -82,11 +142,22 @@ index fac06c4..b757620 100644
  # The HTML pages come before the JSON routes, so /auth/cli/keys/{key_id}
  # never takes /auth/cli/keys/manage.
  app.include_router(cli_pages.router)
+ app.include_router(cli_login.router)
+ # Native app sign-in (app/auth/mobile.py).
+ app.include_router(mobile_auth.router)
+ # Add your own resource routers here (docs/add-a-resource.md).
+ app.include_router(me.router, prefix="/api")
++app.include_router(customer_account.router, prefix="/api")
+ # GET /llms.txt: off (404) until [llms_txt].llms_txt_public_url is set.
+ app.include_router(llms_txt.router)
+ app.include_router(analytics.router, prefix="/api")
+ # GET /robots.txt and /sitemap.xml (app/web_client.py).
 diff --git a/app/routes/auth.py b/app/routes/auth.py
-index 7a54c1f..964807d 100644
+index 74068ec..e17f01b 100644
 --- a/app/routes/auth.py
 +++ b/app/routes/auth.py
-@@ -20,11 +20,15 @@ from authlib.integrations.starlette_client import OAuth
+@@ -19,13 +19,17 @@ import httpx2
+ from authlib.integrations.starlette_client import OAuth
  from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
  from fastapi.responses import RedirectResponse
@@ -102,7 +173,9 @@ index 7a54c1f..964807d 100644
 
  GOOGLE_DISCOVERY_URL = "https://accounts.google.com/.well-known/openid-configuration"
  # Google documents both forms of the ID token `iss` claim.
-@@ -191,7 +195,7 @@ async def current_session(request: Request, claims: dict = Depends(auth.validate
+ GOOGLE_ISSUERS = ["https://accounts.google.com", "accounts.google.com"]
+@@ -190,9 +194,9 @@ async def callback(request: Request):
+ async def current_session(request: Request, claims: dict = Depends(auth.validate_token)):
      """The caller's identity. People also get the CSRF token for writes."""
      body = {"user_id": claims["sub"], "auth_method": claims["auth_method"],
              "scopes": claims["scopes"]}
@@ -111,22 +184,26 @@ index 7a54c1f..964807d 100644
          body["email"] = claims.get("email")
          body["csrf_token"] = request.session.get(auth.SESSION_CSRF)
          # The kind of a person's session, as GET /auth/mobile/session reports it.
-@@ -203,7 +207,9 @@ async def current_session(request: Request, claims: dict = Depends(auth.validate
+         # A "customer" subject never acts as the operator. An app that adds
+@@ -202,9 +206,11 @@ async def current_session(request: Request, claims: dict = Depends(auth.validate
+     return body
 
 
  @router.post("/logout", status_code=204)
 -async def logout(request: Request):
 +async def logout(request: Request, db: AsyncSession = Depends(get_db)):
-+    if customer.has_session(request):
++    if customer.has_logout(request):
 +        return await customer_auth.logout(request, db)
      auth.require_configured()
      if request.headers.get("authorization") is not None:
          raise HTTPException(status_code=400, detail="logout_is_for_browser_sessions")
+     if request.session.get(auth.SESSION_USER_ID):
 diff --git a/app/routes/cli_login.py b/app/routes/cli_login.py
 index 3ca18e9..36a4c46 100644
 --- a/app/routes/cli_login.py
 +++ b/app/routes/cli_login.py
-@@ -28,7 +28,7 @@ from pydantic import (
+@@ -27,9 +27,9 @@ from pydantic import (
+     field_validator,
  )
  from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -135,7 +212,9 @@ index 3ca18e9..36a4c46 100644
  from app.auth import middleware as auth
  from app.db.engine import get_db
  from app.services import cli_login_service as service
-@@ -181,6 +181,7 @@ async def exchange_token(body: CliTokenRequest, request: Request, response: Resp
+
+@@ -180,15 +180,17 @@ async def exchange_token(body: CliTokenRequest, request: Request, response: Resp
+ @router.get("/keys", response_model=CliKeyList)
  async def list_keys(claims: dict = Depends(auth.validate_token),
                      db: AsyncSession = Depends(get_db)):
      """The caller's keys, including AGENT_CREDENTIALS entries (read-only here)."""
@@ -143,7 +222,7 @@ index 3ca18e9..36a4c46 100644
      return CliKeyList(keys=await service.list_keys(db, claims["sub"]))
 
 
-@@ -188,6 +189,7 @@ async def list_keys(claims: dict = Depends(auth.validate_token),
+ @router.delete("/keys/{key_id}", status_code=204)
  async def revoke_key(key_id: str, claims: dict = Depends(auth.validate_token),
                       db: AsyncSession = Depends(get_db)):
      """Revoke one of the caller's keys. A read key cannot revoke other keys."""
@@ -151,11 +230,26 @@ index 3ca18e9..36a4c46 100644
      return await _revoke(db, claims["sub"], key_id)
 
 
+ @router.post("/logout", status_code=204)
+diff --git a/client/package.json b/client/package.json
+index 6255318..5f9612d 100644
+--- a/client/package.json
++++ b/client/package.json
+@@ -62,8 +62,9 @@
+     "@rn-primitives/toggle-group": "1.5.2",
+     "class-variance-authority": "0.7.1",
+     "clsx": "2.1.1",
+     "expo": "58.1.4",
++    "expo-apple-authentication": "~58.0.3",
+     "expo-constants": "~58.0.16",
+     "expo-crypto": "~58.0.9",
+     "expo-linking": "~58.0.17",
+     "expo-router": "~58.1.1",
 diff --git a/client/src/analytics/page-view.ts b/client/src/analytics/page-view.ts
 index 2423f2c..f2edf48 100644
 --- a/client/src/analytics/page-view.ts
 +++ b/client/src/analytics/page-view.ts
-@@ -1,6 +1,6 @@
+@@ -1,7 +1,7 @@
  /** iOS and Android send no page views. See `page-view.web.ts`. */
 
 -export type PageLabel = "/" | "/login" | "/home";
@@ -163,11 +257,13 @@ index 2423f2c..f2edf48 100644
 
  export function resetAnalyticsForTests() {}
 
+ export async function trackPageView(_page: PageLabel): Promise<void> {}
 diff --git a/client/src/analytics/page-view.web.ts b/client/src/analytics/page-view.web.ts
 index e7afbbf..ce300c0 100644
 --- a/client/src/analytics/page-view.web.ts
 +++ b/client/src/analytics/page-view.web.ts
-@@ -11,7 +11,7 @@
+@@ -10,9 +10,9 @@
+  */
 
  import { useEffect, useRef } from "react";
 
@@ -176,23 +272,23 @@ index e7afbbf..ce300c0 100644
 
  type AnalyticsConfig = { website_id: string; send_url: string };
 
+ let configRequest: Promise<AnalyticsConfig | null> | undefined;
 diff --git a/client/src/app/(app)/home.tsx b/client/src/app/(app)/home.tsx
-index 90fbead..4a7d556 100644
+index 90fbead..c57745e 100644
 --- a/client/src/app/(app)/home.tsx
 +++ b/client/src/app/(app)/home.tsx
-@@ -3,9 +3,10 @@
+@@ -2,8 +2,9 @@
+  * The signed-in starter screen: who is signed in, and Sign out. Replace it
   * with your own screens; docs/add-a-resource.md lists the steps.
   */
 
 +import { Link } from "expo-router";
  import type { Metadata } from "expo-router/server";
  import { useEffect } from "react";
--import { View } from "react-native";
-+import { Platform, View } from "react-native";
+ import { View } from "react-native";
 
- import { usePageView } from "@/analytics/page-view";
- import { APP_NAME } from "@/app-info";
-@@ -35,9 +36,17 @@ export default function Home() {
+@@ -34,11 +35,17 @@ export default function Home() {
+   return (
      <Page
        title={TITLE}
        headerEnd={
@@ -200,12 +296,10 @@ index 90fbead..4a7d556 100644
 -          <Text>Sign out</Text>
 -        </Button>
 +        <>
-+          {/* customer-auth: account linking is web only in this recipe version. */}
-+          {Platform.OS === "web" ? (
-+            <Link href="/account" className="flex min-h-11 flex-row items-center rounded-sm px-sm">
-+              <Text>Account</Text>
-+            </Link>
-+          ) : null}
++          {/* customer-auth: the phone app needs this link too, for account deletion. */}
++          <Link href="/account" className="flex min-h-11 flex-row items-center rounded-sm px-sm">
++            <Text>Account</Text>
++          </Link>
 +          <Button variant="ghost" onPress={() => void signOut()}>
 +            <Text>Sign out</Text>
 +          </Button>
@@ -213,11 +307,13 @@ index 90fbead..4a7d556 100644
        }
      >
        <View className="gap-xs">
+         <Text variant="h1">You are signed in</Text>
 diff --git a/client/src/app/login.tsx b/client/src/app/login.tsx
-index cdc9b97..4fae24d 100644
+index cdc9b97..af6909a 100644
 --- a/client/src/app/login.tsx
 +++ b/client/src/app/login.tsx
-@@ -14,6 +14,7 @@ import { APP_NAME } from "@/app-info";
+@@ -13,8 +13,9 @@ import { usePageView } from "@/analytics/page-view";
+ import { APP_NAME } from "@/app-info";
  import { Button } from "@/components/button";
  import { Page } from "@/components/page";
  import { Text } from "@/components/text";
@@ -225,7 +321,9 @@ index cdc9b97..4fae24d 100644
  import { safeNextPath, SignInError, useSession, type SessionStatus } from "@/session";
  import { isServerPath, openServerPage } from "@/session/server-page";
 
-@@ -53,11 +54,12 @@ export function messageFor(code: string | undefined, status: SessionStatus): str
+ const TITLE = `Sign in · ${APP_NAME}`;
+@@ -52,13 +53,14 @@ export function messageFor(code: string | undefined, status: SessionStatus): str
+ }
 
  export default function Login() {
    usePageView("/login");
@@ -239,25 +337,31 @@ index cdc9b97..4fae24d 100644
 
    if (status === "signed_in") {
      // The backend can send a browser here with a server page as `next`, such
-@@ -109,6 +111,9 @@ export default function Login() {
+     // as the phone sign-in confirmation. The router cannot open that page.
+@@ -108,8 +110,11 @@ export default function Login() {
+         />
          <Text className="text-signin-ink">Sign in with Google</Text>
        </Button>
        <Text variant="small">Use a Google account approved by the app operator.</Text>
-+      {/* customer-auth: web only; the iOS and Android build renders nothing. A
++      {/* customer-auth: the iOS build can show the Apple button only. A
 +          successful sign-in refreshes the session, and the redirect above opens `next`. */}
 +      {status !== "loading" && status !== "not_configured" ? <CustomerAuth onAuthenticated={refresh} next={customerNext} /> : null}
      </Page>
    );
  }
+
 diff --git a/config/app.toml b/config/app.toml
-index e158445..644ae81 100644
+index e158445..3ff4177 100644
 --- a/config/app.toml
 +++ b/config/app.toml
-@@ -7,5 +7,10 @@ auto_create_tables = false
+@@ -6,6 +6,13 @@ auto_create_tables = false
+ # Comma-separated emails. An empty list denies access.
  auth_allowed_emails = ""
  app_base_url = "http://localhost:8000"
 
 +[customer_auth]
++# email, google, apple, sms. Keep client/src/recipes/customer-auth/config.ts the same.
++methods = ["email", "google"]
 +# Blank disables customer sign-in. synthetic, sandbox, or public. See the recipe guide.
 +mode = ""
 +origin = ""
@@ -265,15 +369,18 @@ index e158445..644ae81 100644
  [llms_txt]
  llms_txt_public_url = ""
 diff --git a/config/render.toml b/config/render.toml
-index ccc8e65..ce91312 100644
+index ccc8e65..a129b6a 100644
 --- a/config/render.toml
 +++ b/config/render.toml
-@@ -4,3 +4,8 @@ auto_create_tables = false
+@@ -3,4 +3,11 @@ auto_create_tables = false
+
  [auth]
  app_base_url = ""
  client_ip_header = "cf-connecting-ip"
 +
 +[customer_auth]
++# email, google, apple, sms. Keep client/src/recipes/customer-auth/config.ts the same.
++methods = ["email", "google"]
 +# Blank disables customer sign-in. Use sandbox or public only with a wired code sender.
 +mode = ""
 +origin = ""

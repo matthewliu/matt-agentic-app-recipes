@@ -22,5 +22,5 @@ guide = "pnpm --filter client export:web"
 run = "pnpm --filter client export:web"
 
 [components]
-customer-auth = "48aecd82aae8bc5ee67b2426f348b7b05c34c660af51a4b77722ba7a089ef8a9"
+customer-auth = "f3a4e06b620415e2a76321e90e1aa1f9585dd97cc15d3610f972eec84f0c5c5a"
 stripe-checkout = "fea640f98bc674072fc3ff43c05bca64e919d6495809b0da7cacd12e2b0d2ed0"

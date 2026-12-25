@@ -1,5 +1,5 @@
 {
-  "bootstrap_commit": "93ed18a3835f1e2ba3564412b7ce8b8dfbc67511",
+  "bootstrap_commit": "d12d6d5654cf969cdc8ab29d54ddc399b3a7fedf",
   "answers": {
     "app_name": "recipe-host",
     "app_description": "Recipe harness host",
@@ -14,5 +14,5 @@
     "PRODUCT.md",
     "app/routes/llms_txt.py"
   ],
-  "copier": "copier 9.19.1"
+  "copier": "copier 9.19.2"
 }

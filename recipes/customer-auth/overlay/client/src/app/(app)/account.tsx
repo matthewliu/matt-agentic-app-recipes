@@ -1,6 +1,6 @@
 /**
- * The signed-in account screen: add an email or Google sign-in method to
- * the current customer account. A host Google session acts for a separate
+ * The signed-in account screen: the sign-in methods of the current customer
+ * account, a new method, and account deletion. A host Google session acts for a separate
  * customer account, bound to the same Google identity, with its own data.
  * The `(app)` layout already requires a signed-in session.
  */
@@ -12,7 +12,7 @@ import { usePageView } from "@/analytics/page-view";
 import { APP_NAME } from "@/app-info";
 import { Page } from "@/components/page";
 import { Text } from "@/components/text";
-import { CustomerAuth } from "@/recipes/customer-auth/CustomerAuth";
+import { AccountSettings } from "@/recipes/customer-auth/AccountSettings";
 import { useSession } from "@/session";
 
 const TITLE = `Account · ${APP_NAME}`;
@@ -23,7 +23,7 @@ export function generateMetadata(): Metadata {
 
 export default function Account() {
   usePageView("/account");
-  const { email, refresh } = useSession();
+  const { email } = useSession();
   return (
     <Page title={TITLE} className="max-w-md">
       <Text variant="h1">Account</Text>
@@ -33,7 +33,7 @@ export default function Account() {
         and a remount would hide the success message. Sign-out unmounts this
         screen, and the backend binds each proof to the account that started it.
       */}
-      <CustomerAuth mode="link" onAuthenticated={refresh} />
+      <AccountSettings />
       <Link href="/home" className="flex min-h-11 flex-row items-center self-start rounded-sm">
         <Text className="underline">Back to Home</Text>
       </Link>

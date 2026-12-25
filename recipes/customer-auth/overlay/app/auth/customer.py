@@ -2,28 +2,40 @@
 
 import hmac
 import secrets
+from contextlib import asynccontextmanager
 from typing import NoReturn
 
 from fastapi import HTTPException, Request
+from sqlalchemy import update
 
 from app.auth import middleware as legacy
+from app.db.customer_models import CustomerSession
+from app.db.engine import get_db
 from app.services.customer_identity import (
     CUSTOMER_OWNER_PREFIX,
     AccountUpgradeRequired,
     CustomerRuntime,
+    account_admitted,
     account_for_owner,
     customer_settings,
+    digest,
     session_account,
-    verified_contact,
 )
 
 TOKEN = "customer_session"
 FLOW = "customer_flow"
+# Holds the token of a sign-in to an account that waits for deletion. It is no session.
+RESTORE = "customer_restore"
 CSRF = "csrf"
 
 
 def has_session(request: Request) -> bool:
     return TOKEN in request.session
+
+
+def has_logout(request: Request) -> bool:
+    """Whether the host's logout must run the customer logout: for a session, or a restore offer."""
+    return has_session(request) or RESTORE in request.session
 
 
 def runtime(request: Request) -> CustomerRuntime:
@@ -76,11 +88,29 @@ def reject_session(claims: dict) -> None:
                       sub=claims["sub"])
 
 
-def reset_cookie(request, token):
+def reset_cookie(request, token, *, key=TOKEN):
     request.session.clear()
     request.session.update(
-        {TOKEN: token, FLOW: secrets.token_urlsafe(32), CSRF: secrets.token_urlsafe(32)}
+        {key: token, FLOW: secrets.token_urlsafe(32), CSRF: secrets.token_urlsafe(32)}
     )
+
+
+async def revoke_session(db, token: str) -> None:
+    await db.execute(
+        update(CustomerSession)
+        .where(CustomerSession.token_hash == digest(token))
+        .values(revoked=True)
+    )
+
+
+@asynccontextmanager
+async def database(app):
+    """A session of its own, from the same source as a route's `Depends(get_db)`."""
+    sessions = app.dependency_overrides.get(get_db, get_db)()
+    try:
+        yield await anext(sessions)
+    finally:
+        await sessions.aclose()
 
 
 def upgrade_required() -> NoReturn:
@@ -136,7 +166,7 @@ async def context(request, db, config, *, create=False):
         if not value:
             raise HTTPException(401, "verification_failed")
         account, _ = value
-        if not config.permits_email(await verified_contact(db, account.id)):
+        if not await account_admitted(db, config, account.id):
             raise HTTPException(401, "verification_failed")
     else:
         claims = host_claims(request, config)
@@ -165,8 +195,7 @@ async def validate_session(request: Request, db) -> dict:
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         check_csrf(request, config.origin)
     account, _ = value
-    email = await verified_contact(db, account.id)
-    if not email or not config.permits_email(email):
+    if not await account_admitted(db, config, account.id):
         raise HTTPException(401, "not_authenticated")
     return {
         "sub": account.owner_id,
