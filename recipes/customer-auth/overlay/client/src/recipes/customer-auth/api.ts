@@ -8,7 +8,10 @@
  * this module never adds one. Codes, intents, and tokens stay in memory.
  */
 
-export type CustomerAuthMode = "signin" | "link";
+import type { CustomerMethod } from "./config";
+
+/** `reauth` signs in again to the current account, to confirm the owner. */
+export type CustomerAuthMode = "signin" | "link" | "reauth";
 
 export type CustomerAuthProps = {
   /** `signin` on the login screen. `link` on a signed-in account screen. */
@@ -20,21 +23,93 @@ export type CustomerAuthProps = {
    * sign-in page. The server ignores a path that would leave the app.
    */
   next?: string;
+  /** The methods to show. Default: `METHODS` in `config.ts`. */
+  methods?: readonly CustomerMethod[];
+  /**
+   * The server asked for a fresh sign-in, because the last one is too old. With `google`, only
+   * a Google sign-in counts, also when the last sign-in with another method is fresh.
+   */
+  onProofNeeded?: (method?: "google") => void;
+  /** Link mode: false when the account has no email that can get an owner code. */
+  ownerCode?: boolean;
 };
 
+/** `GET /api/customer/account`. Labels are masked. */
+export type CustomerAccount = {
+  methods: { kind: CustomerMethod; label: string }[];
+  /** Methods whose fresh sign-in confirms the owner. */
+  proof_methods: CustomerMethod[];
+  /** True while the last sign-in is fresh enough to add a method or delete the account. */
+  owner_proof: boolean;
+  deletion_grace_days: number;
+};
+
+/** Check the shape before the screen uses it. */
+export function isCustomerAccount(value: unknown): value is CustomerAccount {
+  const account = value as CustomerAccount | null;
+  return (
+    typeof account === "object" &&
+    account !== null &&
+    Array.isArray(account.methods) &&
+    Array.isArray(account.proof_methods) &&
+    typeof account.owner_proof === "boolean" &&
+    typeof account.deletion_grace_days === "number"
+  );
+}
+
+export const METHOD_NAMES: Record<CustomerMethod, string> = {
+  email: "Email",
+  google: "Google",
+  apple: "Apple",
+  sms: "Phone",
+};
+
+/** The date of a server time in seconds, in the person's language. Null for a value that is no date. */
+export function dateOf(seconds: unknown): string | null {
+  const date = new Date(Number(seconds) * 1000);
+  return Number(seconds) > 0 && !Number.isNaN(date.getTime())
+    ? date.toLocaleDateString(undefined, { dateStyle: "long" })
+    : null;
+}
+
 /** A started proof. `ownerVerified` is false until the current account is confirmed (link mode). */
-export type Pending = { intent_id: string; authorization_url?: string; ownerVerified: boolean };
+export type Pending = {
+  intent_id: string;
+  method: CustomerMethod;
+  authorization_url?: string;
+  ownerVerified: boolean;
+};
 
 export const GOOGLE_ORIGIN = "https://accounts.google.com";
+export const APPLE_ORIGIN = "https://appleid.apple.com";
 
 export const MESSAGES = {
   unavailable: "Sign-in is unavailable. Try again later.",
   failed: "Verification failed. Check the code or start again.",
   cannotLink: "This account cannot add a sign-in method now.",
   invalidEmail: "Enter a valid email address.",
+  invalidPhone: "Enter a valid mobile number. Start with + and the country code if it is not a local number.",
+  country: "This app cannot send texts to that country.",
+  confirmOwner: "Confirm that it is you first, then try again.",
+  confirmGoogle: "Confirm that it is you with Google first, then add the email again.",
+  noProofMethod:
+    "You cannot confirm that it is you here now, because no sign-in method that can do it is available. Contact support to add a sign-in method or to delete your account.",
+  phoneInUse: "Another account uses this number. Sign in to that account with the number instead.",
+  phoneLinked: "This account already has a phone number.",
+  restoreFailed: "The account was not restored. Sign in again to get a new restore option.",
   later: "Too many attempts. Wait a few minutes, then try again.",
   retry: "Please try again.",
 } as const;
+
+/** Fixed text for each server code that the person can act on. */
+const DETAILS: Record<string, string> = {
+  invalid_phone_number: MESSAGES.invalidPhone,
+  country_not_supported: MESSAGES.country,
+  owner_proof_required: MESSAGES.confirmOwner,
+  google_proof_required: MESSAGES.confirmGoogle,
+  phone_in_use: MESSAGES.phoneInUse,
+  phone_already_linked: MESSAGES.phoneLinked,
+};
 
 export class CustomerAuthError extends Error {
   constructor(message: string) {
@@ -43,9 +118,9 @@ export class CustomerAuthError extends Error {
   }
 }
 
-/** A sign-in code is exactly eight digits. */
-export function isCode(value: string): boolean {
-  return /^[0-9]{8}$/.test(value);
+/** An email code is exactly eight digits. The SMS provider sends four to ten. */
+export function isCode(value: string, sms = false): boolean {
+  return (sms ? /^[0-9]{4,10}$/ : /^[0-9]{8}$/).test(value);
 }
 
 /**
@@ -59,7 +134,7 @@ export function isEmail(value: string): boolean {
 /**
  * POST `data` to `/auth/customer/<path>` with a fresh CSRF token.
  * Returns the JSON body, or `{}` for 204. Throws `CustomerAuthError` with fixed text:
- * `later` for 429, `unavailable` for 503, else `failure`.
+ * `later` for 429, `unavailable` for 503, a known server code's text, else `failure`.
  */
 export async function postCustomer(
   path: string,
@@ -81,18 +156,20 @@ export async function postCustomer(
   if (!response.ok) {
     if (response.status === 429) throw new CustomerAuthError(MESSAGES.later);
     if (response.status === 503) throw new CustomerAuthError(MESSAGES.unavailable);
-    throw new CustomerAuthError(failure);
+    const detail = ((await response.json().catch(() => null)) as { detail?: unknown } | null)?.detail;
+    const known = typeof detail === "string" && Object.prototype.hasOwnProperty.call(DETAILS, detail);
+    throw new CustomerAuthError(known ? DETAILS[detail as string]! : failure);
   }
   return response.status === 204 ? {} : ((await response.json()) as Record<string, unknown>);
 }
 
-/** Leave the app for a checked Google URL (web). Tests replace this function. */
+/** Leave the page for a checked provider URL or an app path (web). Tests replace this function. */
 export function goTo(url: string): void {
   window.location.assign(url);
 }
 
-/** Accept only a Google authorization URL. Anything else stops the flow. */
-export function googleDestination(url: unknown): string {
+/** Accept only an authorization URL of the chosen provider. Anything else stops the flow. */
+export function providerDestination(url: unknown, method: "google" | "apple"): string {
   if (typeof url !== "string") throw new CustomerAuthError(MESSAGES.unavailable);
   let destination: URL;
   try {
@@ -100,8 +177,9 @@ export function googleDestination(url: unknown): string {
   } catch {
     throw new CustomerAuthError(MESSAGES.unavailable);
   }
+  const origin = method === "google" ? GOOGLE_ORIGIN : APPLE_ORIGIN;
   // A `blob:` URL reports its inner origin, so check the scheme as well.
-  if (destination.protocol !== "https:" || destination.origin !== GOOGLE_ORIGIN) {
+  if (destination.protocol !== "https:" || destination.origin !== origin) {
     throw new CustomerAuthError(MESSAGES.unavailable);
   }
   return destination.href;

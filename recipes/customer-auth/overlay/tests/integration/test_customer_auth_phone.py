@@ -17,14 +17,14 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, func, select, text, update
 
 from app.auth import customer, customer_mobile, mobile
+from app.customer_methods import flow
+from app.customer_methods.google import GoogleExternal
 from app.db.customer_models import CustomerIdentity, PersonalAccount
 from app.db.models import MobileSession
 from app.main import app
-from app.routes import customer_auth
 from app.routes import mobile_auth as mobile_routes
 from app.services.customer_identity import (
     CustomerRuntime,
-    GoogleExternal,
     RecordingEmailSender,
     customer_settings,
 )
@@ -117,7 +117,7 @@ async def google_sign_in(client, google, **payload):
 def saved_next(client):
     """The return path in the signed session cookie, or None."""
     value = client.cookies.get("session") or client.cookies.get("__Host-session")
-    return json.loads(base64.b64decode(value.split(".")[0])).get(customer_auth.NEXT)
+    return json.loads(base64.b64decode(value.split(".")[0])).get(flow.NEXT)
 
 
 def params() -> dict:

@@ -11,6 +11,7 @@ from sqlalchemy import func, select, update
 
 from app.auth.middleware import ACTOR_SUB_HEADER
 from app.config import auth_settings
+from app.customer_methods.google import GoogleExternal
 from app.db.customer_models import (
     CustomerIdentity,
     CustomerIntent,
@@ -24,7 +25,6 @@ from app.services.customer_identity import (
     CODE_TTL,
     CustomerRuntime,
     CustomerSettings,
-    GoogleExternal,
     RecordingEmailSender,
     customer_settings,
 )
@@ -692,6 +692,23 @@ async def test_host_browser_session_contract_and_logout(customer_runtime, google
         assert (await replay.get(PROFILE)).status_code == 401
 
 
+async def test_host_logout_ends_a_restore_offer(customer_runtime, google_client):
+    """The browser holds only the restore cookie, and no session."""
+    await enroll(google_client, customer_runtime)
+    auth = await headers(google_client)
+    asked = await google_client.post(BASE + "/deletion", json={"confirm": True}, headers=auth)
+    assert asked.status_code == 200, asked.text
+    assert (await enroll(google_client, customer_runtime)).json()["status"] == "pending_deletion"
+    auth = await headers(google_client)
+    copied = dict(google_client.cookies)
+    logout = await google_client.post("/auth/logout", headers=auth)
+    assert logout.status_code == 204, logout.text
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url=google_fake.BASE_URL, cookies=copied
+    ) as thief:
+        assert (await thief.post(BASE + "/restore", json={}, headers=auth)).status_code == 401
+
+
 async def test_invalid_google_signature_and_delivery_failure(
     customer_runtime, google, google_client, monkeypatch, db_session
 ):
@@ -723,18 +740,19 @@ async def test_untrusted_email_and_code_text_fail_generically(customer_runtime, 
     assert result.status_code == 401
 
 
-async def test_cached_google_without_auth_time_signs_in_but_cannot_link_without_owner_code(
+async def test_cached_google_without_auth_time_signs_in_and_can_add_an_email(
     customer_runtime, google, google_client
 ):
     google.claim_overrides.pop("auth_time")
     signed_in = await google_signin(google_client, google)
     assert signed_in.status_code == 200, signed_in.text
-    refused = await google_client.post(
+    # Changed in 0.8: Google sends no `auth_time`, so the time of this sign-in counts.
+    started = await google_client.post(
         BASE + "/email/start",
         headers=await headers(google_client),
         json={"email": "new-method@example.com", "purpose": "link"},
     )
-    assert refused.status_code == 401
+    assert started.status_code == 202 and started.json()["owner_verified"] is True
 
 
 def sandbox(runtime, monkeypatch):
@@ -815,17 +833,65 @@ async def test_host_email_admission_precedes_sends_and_rate_counters(
     assert await db_session.scalar(select(func.count()).select_from(CustomerIntent)) == 0
 
 
-async def test_public_google_contact_cannot_authorize_linking(
-    customer_runtime, google, google_client
-):
+async def test_a_fresh_google_sign_in_adds_an_email(customer_runtime, google, google_client):
+    """Changed in 0.8. In 0.7, a customer with only Google could not add an email."""
+    first = await google_signin(google_client, google)
+    assert first.status_code == 200
+    started, auth = await start_email(google_client, "new@example.com", "link")
+    assert started.json()["owner_verified"] is True
+    # One code, to the new address. Google's contact address gets nothing and proves nothing.
+    (message,) = customer_runtime.sender.messages
+    assert message["recipient"] == "new@example.com"
+    body = {"intent_id": started.json()["intent_id"], "code": message["code"]}
+    linked = await google_client.post(BASE + "/email/verify", headers=auth, json=body)
+    assert linked.status_code == 200 and linked.json() == first.json()
+    async with new_browser() as other:
+        assert (await enroll(other, customer_runtime)).json() == first.json()
+
+
+async def test_an_old_google_sign_in_adds_no_email(customer_runtime, google, google_client):
+    now = int(time.time())
+    customer_runtime.clock = lambda: now
     assert (await google_signin(google_client, google)).status_code == 200
-    response = await google_client.post(
-        BASE + "/email/start",
-        headers=await headers(google_client),
-        json={"email": "new@example.com", "purpose": "link"},
+    started, auth = await start_email(google_client, "new@example.com", "link")
+    code = customer_runtime.sender.messages[-1]["code"]
+    now += 301
+    late = await google_client.post(
+        BASE + "/email/verify", headers=auth,
+        json={"intent_id": started.json()["intent_id"], "code": code},
     )
-    assert response.status_code == 401
-    assert customer_runtime.sender.messages == []
+    assert late.status_code == 401
+    # The reply is the same for every address, also one that is not valid.
+    for email in ("new@example.com", "not-an-email"):
+        refused = await google_client.post(
+            BASE + "/email/start", headers=auth, json={"email": email, "purpose": "link"}
+        )
+        assert (refused.status_code, refused.json()) == (403, {"detail": "owner_proof_required"})
+    assert len(customer_runtime.sender.messages) == 1
+
+
+async def test_a_second_email_needs_the_owner_code(customer_runtime, google, google_client):
+    """The first email link ends an open Google proof and brings the owner code back."""
+    assert (await google_signin(google_client, google)).status_code == 200
+    open_link, auth = await start_email(google_client, "second@example.com", "link")
+    open_code = customer_runtime.sender.messages[-1]["code"]
+    async with new_browser() as other:
+        assert (await google_signin(other, google)).status_code == 200
+        started, other_auth = await start_email(other, "first@example.com", "link")
+        body = {
+            "intent_id": started.json()["intent_id"],
+            "code": customer_runtime.sender.messages[-1]["code"],
+        }
+        done = await other.post(BASE + "/email/verify", headers=other_auth, json=body)
+        assert done.status_code == 200
+    refused = await google_client.post(
+        BASE + "/email/verify", headers=auth,
+        json={"intent_id": open_link.json()["intent_id"], "code": open_code},
+    )
+    assert refused.status_code == 401
+    again, _ = await start_email(google_client, "second@example.com", "link")
+    assert "owner_verified" not in again.json()
+    assert customer_runtime.sender.messages[-2]["recipient"] == "first@example.com"
 
 
 async def test_owner_proof_is_separate_browser_bound_and_intent_bound(
@@ -1266,20 +1332,20 @@ async def test_start_keeps_every_rate_row_in_one_window(
     another start for the same user holds, while that start waits for the identity.
     """
     from app.db.customer_models import CustomerRate
-    from app.routes import customer_auth as routes
+    from app.customer_methods import flow
 
     sandbox(customer_runtime, monkeypatch)
     await google_fake.sign_in(google_client, google)
     window = 1_000_000
     customer_runtime.clock = lambda: window * CODE_TTL - 1
-    create_target = routes.target_for
+    create_target = flow.target_for
 
     async def target_then_cross_boundary(*args, **kwargs):
         target = await create_target(*args, **kwargs)
         customer_runtime.clock = lambda: window * CODE_TTL + 1
         return target
 
-    monkeypatch.setattr(routes, "target_for", target_then_cross_boundary)
+    monkeypatch.setattr(flow, "target_for", target_then_cross_boundary)
     started = await google_client.post(
         BASE + "/google/start", json={"purpose": "link"}, headers=await headers(google_client)
     )

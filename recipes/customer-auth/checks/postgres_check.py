@@ -63,11 +63,13 @@ async def exercise(url):
         PersonalAccount,
     )
     from app.db.models import UserProfile
-    from app.routes.customer_auth import EmailStart, Verify, email_start, email_verify, link_verify
+    from app.customer_methods.email_code import EmailStart, email_start, email_verify
+    from app.customer_methods.flow import Verify
+    from app.customer_methods.google import GoogleExternal
+    from app.routes.customer_auth import link_verify
     from app.services.customer_identity import (
         CODE_TTL,
         CustomerRuntime,
-        GoogleExternal,
         RecordingEmailSender,
         account_for_owner,
         allow_attempt,
@@ -517,6 +519,180 @@ async def exercise(url):
         await observers.dispose()
 
 
+OLD_ACCOUNT = "00000000-0000-4000-8000-000000000071"
+OLD_EMAIL = "from-0.7@example.com"
+# Rows as version 0.7.1 writes them: an account, its email, a session, and a profile.
+OLD_ROWS = f"""
+INSERT INTO user_profiles (user_id, timezone) VALUES ('customer:{OLD_ACCOUNT}', 'Asia/Tokyo');
+INSERT INTO recipe_customer_accounts (id, owner_id)
+  VALUES ('{OLD_ACCOUNT}', 'customer:{OLD_ACCOUNT}');
+INSERT INTO recipe_customer_identities (issuer, subject, account_id, contact_email)
+  VALUES ('email-code', '{OLD_EMAIL}', '{OLD_ACCOUNT}', '{OLD_EMAIL}');
+INSERT INTO recipe_customer_sessions (token_hash, account_id, authenticated_at, expires_at, revoked)
+  VALUES (encode(sha256('old-token'), 'hex'), '{OLD_ACCOUNT}', {NOW}, {NOW + 3600}, false);
+"""
+
+
+async def exercise_deletion(url):
+    """The 0.7.1 account after the upgrade, then phone links, restore, and deletion in races."""
+    from types import SimpleNamespace
+
+    import httpx2
+    from sqlalchemy.exc import IntegrityError
+
+    from app.customer_methods.google import GoogleExternal
+    from app.db.customer_models import CustomerIdentity, CustomerSession, PersonalAccount
+    from app.db.engine import get_db
+    from app.db.models import UserProfile
+    from app.services import customer_deletion
+    from app.services.customer_identity import (
+        DAY,
+        EMAIL_ISSUER,
+        PHONE_ISSUER,
+        CustomerRuntime,
+        RecordingEmailSender,
+        issue_session,
+        proof_methods,
+        resolve_identity,
+        session_account,
+    )
+
+    engine = create_async_engine(url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def database():
+        async with sessions() as db:
+            yield db
+
+    app = SimpleNamespace(state=SimpleNamespace(), dependency_overrides={get_db: database})
+    clock = {"now": NOW}
+
+    def no_network(request):
+        raise AssertionError("No provider request allowed")
+
+    runtime = CustomerRuntime(
+        origin="http://localhost:8000",
+        pepper=b"synthetic-pepper-for-pg-check-only",
+        sender=RecordingEmailSender(),
+        google=GoogleExternal(
+            "synthetic-client", "synthetic-secret", httpx2.MockTransport(no_network)
+        ),
+        clock=lambda: clock["now"],
+    )
+
+    async def sign_in(email):
+        async with sessions() as db, db.begin():
+            account = await resolve_identity(
+                db, EMAIL_ISSUER, email, email, purpose="signin", target=None
+            )
+            return account.id
+
+    async def link_phone(account_id, number):
+        async with sessions() as db, db.begin():
+            db.add(CustomerIdentity(issuer=PHONE_ISSUER, subject=number, account_id=account_id))
+
+    try:
+        # A 0.7.1 account keeps its ID, its profile, and its session.
+        assert await sign_in(OLD_EMAIL) == OLD_ACCOUNT
+        async with sessions() as db:
+            account, session = await session_account(db, "old-token", NOW + 1)
+            profile = await db.get(UserProfile, account.owner_id)
+            assert (account.id, account.status, account.legal_hold) == (
+                OLD_ACCOUNT, "active", False,
+            )
+            assert profile.timezone == "Asia/Tokyo"
+            # The old session names no method, so it proves nothing until a new sign-in.
+            assert session.method is None
+            assert await proof_methods(db, OLD_ACCOUNT) == {"email"}
+        print(json.dumps({"case": "upgrade_from_0.7.1", "account_kept": True}), flush=True)
+
+        # Two accounts race for one number, and one account races for two numbers.
+        first, second = await sign_in("race1@example.com"), await sign_in("race2@example.com")
+        for name, links in {
+            "one_number_two_accounts": [(first, "+14155552671"), (second, "+14155552671")],
+            "one_account_two_numbers": [(second, "+14155552672"), (second, "+14155552673")],
+        }.items():
+            async with sessions() as db, db.begin():
+                await db.execute(
+                    text("DELETE FROM recipe_customer_identities WHERE issuer = 'phone'")
+                )
+            results = await asyncio.gather(
+                *(link_phone(*link) for link in links), return_exceptions=True
+            )
+            refused = [result for result in results if isinstance(result, IntegrityError)]
+            assert len(refused) == 1 and results.count(None) == 1, results
+            print(json.dumps({"case": name, "linked": 1, "refused": 1}), flush=True)
+
+        # Deletion waits, and then two workers delete each due account once.
+        due = [await sign_in(f"due{number}@example.com") for number in range(5)]
+        for account_id in due:
+            async with sessions() as db, db.begin():
+                assert await customer_deletion.request_deletion(db, app, runtime, account_id)
+        assert await customer_deletion.delete_due_accounts(app, runtime) == 0
+        async with sessions() as db, db.begin():
+            await customer_deletion.set_legal_hold(db, due[0], True)
+        clock["now"] = NOW + 30 * DAY
+        counts = await asyncio.gather(
+            *(customer_deletion.delete_due_accounts(app, runtime) for _ in range(3))
+        )
+        assert sum(counts) == 4, counts
+        async with sessions() as db:
+            left = set(await db.scalars(select(PersonalAccount.id)))
+        assert left == {OLD_ACCOUNT, first, second, due[0]}, left
+        print(
+            json.dumps({"case": "concurrent_workers", "deleted": sum(counts), "held": 1}),
+            flush=True,
+        )
+
+        # An app record with a foreign key stops the deletion, unless the app keeps the profile.
+        clock["now"] = NOW
+        async with sessions() as db, db.begin():
+            await db.execute(
+                text(
+                    "CREATE TABLE check_orders"
+                    " (owner_id varchar NOT NULL REFERENCES user_profiles(user_id))"
+                )
+            )
+            await db.execute(
+                text("INSERT INTO check_orders VALUES (:owner)"), {"owner": f"customer:{second}"}
+            )
+            await customer_deletion.request_deletion(db, app, runtime, second)
+        clock["now"] = NOW + 30 * DAY
+        assert await customer_deletion.delete_due_accounts(app, runtime) == 0
+        runtime.keep_profile = True
+        assert await customer_deletion.delete_due_accounts(app, runtime) == 1
+        async with sessions() as db, db.begin():
+            assert await db.scalar(text("SELECT count(*) FROM check_orders")) == 1
+            assert await db.get(PersonalAccount, second) is None
+            await db.execute(text("DROP TABLE check_orders"))
+        print(json.dumps({"case": "kept_order", "account_deleted": True}), flush=True)
+
+        # Two restores of one token: one works. A restored account is not deleted.
+        clock["now"] = NOW
+        async with sessions() as db, db.begin():
+            await customer_deletion.request_deletion(db, app, runtime, first)
+            token = await issue_session(
+                db, first, NOW, None, method="email", purpose="restore", ttl=600
+            )
+
+        async def restore():
+            async with sessions() as db, db.begin():
+                return await customer_deletion.restore(db, app, runtime, token)
+
+        restored = await asyncio.gather(restore(), restore())
+        assert sum(result is not None for result in restored) == 1, restored
+        async with sessions() as db:
+            live = await db.scalar(
+                select(func.count())
+                .select_from(CustomerSession)
+                .where(CustomerSession.account_id == first, CustomerSession.revoked.is_(False))
+            )
+        assert live == 1, live
+        print(json.dumps({"case": "concurrent_restore", "restored": 1}), flush=True)
+    finally:
+        await engine.dispose()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("app_root", type=Path, help="Disposable installed Google-mode host")
@@ -661,13 +837,40 @@ def main():
                 DATABASE_URL=url.render_as_string(hide_password=False),
                 PYTHONPATH=str(scratch),
             )
-            for args in (["upgrade", "head"], ["check"]):
+
+            def sql(statement: str) -> str:
+                return command(
+                    [
+                        "docker", "exec", container_id, "psql", "-v", "ON_ERROR_STOP=1",
+                        "-U", "recipe_test", "-d", "recipe_checkout_test", "-Atc", statement,
+                    ]
+                )
+
+            for args in (["upgrade", "recipe_customer_v2"], ["upgrade", "head"], ["check"]):
                 result = command(
                     [sys.executable, "-m", "alembic", "-c", "app/db/migrations/alembic.ini", *args],
                     env=env,
                     cwd=scratch,
                 )
                 print("alembic " + " ".join(args) + ": PASS " + result, flush=True)
+                if args[-1] == "recipe_customer_v2":
+                    sql(OLD_ROWS)
+            asyncio.run(exercise_deletion(url))
+            downgrade = [
+                sys.executable, "-m", "alembic", "-c", "app/db/migrations/alembic.ini",
+                "downgrade",
+            ]
+            refused = subprocess.run(
+                [*downgrade, "recipe_customer_v2"],
+                env=env, cwd=scratch, capture_output=True, text=True, timeout=60,
+            )
+            assert refused.returncode != 0 and "Read the recipe's Rollback" in refused.stderr
+            print("alembic downgrade with a held or phone account: refused", flush=True)
+            # The other checks count every row, so they start from empty tables.
+            sql(
+                "TRUNCATE recipe_customer_accounts, recipe_customer_rates CASCADE;"
+                "DELETE FROM user_profiles;"
+            )
             asyncio.run(exercise(url))
             command(
                 [
@@ -696,7 +899,7 @@ def main():
                     "SELECT count(*) FROM information_schema.tables "
                     "WHERE table_name IN ('recipe_customer_accounts','recipe_customer_identities',"
                     "'recipe_customer_intents','recipe_customer_sessions','recipe_customer_rates',"
-                    "'recipe_customer_registrations');",
+                    "'recipe_customer_registrations','recipe_customer_apple_tokens');",
                 ]
             )
             assert tables == "0", tables

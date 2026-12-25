@@ -14,7 +14,7 @@ beforeEach(() => {
 });
 
 it("renders nothing on the sign-in screen", async () => {
-  const view = await render(<CustomerAuth onAuthenticated={jest.fn()} />);
+  const view = await render(<CustomerAuth methods={["email", "google"]} onAuthenticated={jest.fn()} />);
   expect(view.toJSON()).toBeNull();
   expect(globalThis.fetch).not.toHaveBeenCalled();
 });
