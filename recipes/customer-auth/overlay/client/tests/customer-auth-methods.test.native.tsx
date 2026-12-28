@@ -231,6 +231,32 @@ it("deletes the account with an email code", async () => {
   expect(mockSession.refresh).toHaveBeenCalledTimes(1);
 });
 
+it("deletes an account that has only a phone number with a text code", async () => {
+  api(["sms"]);
+  await render(<AccountSettings />);
+  await openDeletion();
+  await act(async () => fireEvent.press(screen.getByText("Text me a code to confirm")));
+  const start = mockSession.apiFetch.mock.calls.find(([path]) => path === "/api/customer/deletion/start");
+  expect(start?.[1].body).toEqual({ method: "sms" });
+  expect(screen.queryByLabelText("Code from your email")).toBeNull();
+  // A text code has four to ten digits.
+  await act(async () => fireEvent.changeText(screen.getByLabelText("Code from your text message"), "123"));
+  expect(screen.getByText("Yes, delete my account")).toBeTruthy();
+  await act(async () => fireEvent.press(screen.getByText("Yes, delete my account")));
+  expect(confirmation()).toBeUndefined();
+  await act(async () => fireEvent.changeText(screen.getByLabelText("Code from your text message"), "123-456"));
+  await act(async () => fireEvent.press(screen.getByText("Yes, delete my account")));
+  expect(confirmation()).toEqual({ intent_id: "intent", code: "123456" });
+});
+
+it("asks an account with an email and a phone number for the free email code", async () => {
+  api(["email", "sms"]);
+  await render(<AccountSettings />);
+  await openDeletion();
+  expect(screen.getByText("Email me a code to confirm")).toBeTruthy();
+  expect(screen.queryByText("Text me a code to confirm")).toBeNull();
+});
+
 it.each([
   ["deleted", "Your account is deleted."],
   ["pending_deletion", "Your deletion request is saved, and you are signed out on every device."],
@@ -275,6 +301,26 @@ android.each([
   await openDeletion();
   expect(screen.getByText(text)).toBeTruthy();
   expect(screen.queryByText("Continue on the website") !== null).toBe(onWeb);
+});
+
+it("does not offer a new method through support when the account has every kind", async () => {
+  // Every kind is linked, but the operator turned off each method that can confirm.
+  mockSession.apiFetch.mockResolvedValue({ ...account(["email", "google", "apple", "sms"]), proof_methods: [] });
+  await render(<AccountSettings />);
+  await waitFor(() => screen.getByText("Sign-in methods"));
+  await act(async () => fireEvent.press(screen.getAllByText("Delete account")[1]!));
+  expect(screen.getByText(/Contact support to delete your account/)).toBeTruthy();
+  expect(screen.queryByText(/add a sign-in method/)).toBeNull();
+});
+
+it("offers no new method when the account has every kind", async () => {
+  api(["email", "google", "apple", "sms"]);
+  await render(<AccountSettings />);
+  await waitFor(() => screen.getByText("Sign-in methods"));
+  expect(screen.queryByText(/To add a sign-in method/)).toBeNull();
+  api(["email"]);
+  await render(<AccountSettings />);
+  await waitFor(() => screen.getByText(/To add a sign-in method/));
 });
 
 it("opens the website for an account that has only Google", async () => {

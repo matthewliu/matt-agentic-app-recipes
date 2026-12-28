@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -40,6 +40,17 @@ def host_head(app: Path) -> str:
     if match is None:
         raise RuntimeError(f"{first} has no down_revision")
     return match.group(2)
+
+
+def receipts_migration():
+    """The data-only revision `recipe_customer_v4`, loaded from the overlay file."""
+    import importlib.util
+
+    path = ROOT / "overlay/app/db/migrations/versions/recipe_customer_receipts.py"
+    spec = importlib.util.spec_from_file_location("recipe_customer_receipts", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def command(args, *, env=None, cwd=None):
@@ -66,15 +77,17 @@ async def exercise(url):
     from app.customer_methods.email_code import EmailStart, email_start, email_verify
     from app.customer_methods.flow import Verify
     from app.customer_methods.google import GoogleExternal
-    from app.routes.customer_auth import link_verify
     from app.services.customer_identity import (
         CODE_TTL,
         CustomerRuntime,
         RecordingEmailSender,
         account_for_owner,
         allow_attempt,
+        issue_session,
         resolve_identity,
+        EMAIL_ISSUER,
         GOOGLE_ISSUER,
+        MethodAlreadyLinked,
     )
 
     workers = create_async_engine(
@@ -161,14 +174,10 @@ async def exercise(url):
             )
         proof = Verify(intent_id=started["intent_id"], code=runtime.sender.messages[-1]["code"])
 
-        browser_sessions = []
-
         async def verify():
             async with sessions() as db:
                 try:
-                    browser = request()
-                    result = await email_verify(proof, browser, Response(), db)
-                    browser_sessions.append(dict(browser.session))
+                    result = await email_verify(proof, request(), Response(), db)
                     return 200, result["account_id"]
                 except HTTPException as exc:
                     return exc.status_code, None
@@ -219,29 +228,38 @@ async def exercise(url):
             flush=True,
         )
 
-        # Two owner-code requests must observe the row after the first one commits.
+        # The new account already has an email, and an account has one method of each kind.
+        # So the link goes to the Google-only account. A fresh Google sign-in in this browser
+        # is its owner proof. Two verifications of the new address's code must observe the
+        # row after the first one commits.
+        async with sessions() as db:
+            async with db.begin():
+                token = await issue_session(db, old_id, NOW, None, method="google")
+        link_browser = {
+            "csrf": "synthetic-csrf",
+            "customer_flow": "synthetic-link-binding",
+            "customer_session": token,
+        }
         async with sessions() as db:
             linked = await email_start(
                 EmailStart(email="second@example.com", purpose="link"),
-                request(browser_sessions[0]),
+                request(link_browser),
                 Response(),
                 db,
             )
-        owner_code = next(
-            m["code"]
-            for m in runtime.sender.messages
-            if m["intent_id"] == linked["intent_id"] + ":owner"
-        )
-        owner_proof = Verify(intent_id=linked["intent_id"], code=owner_code)
+        (link_message,) = [
+            m for m in runtime.sender.messages if m["intent_id"] == linked["intent_id"]
+        ]
+        assert link_message["recipient"] == "second@example.com"
+        link_proof = Verify(intent_id=linked["intent_id"], code=link_message["code"])
 
-        async def confirm_owner():
+        async def verify_link():
             async with sessions() as db:
                 try:
-                    return (
-                        await link_verify(owner_proof, request(browser_sessions[0]), db)
-                    ).status_code
+                    result = await email_verify(link_proof, request(link_browser), Response(), db)
+                    return 200, result["account_id"]
                 except HTTPException as exc:
-                    return exc.status_code
+                    return exc.status_code, None
 
         tasks, observed = [], []
         try:
@@ -249,26 +267,161 @@ async def exercise(url):
                 async with guard.begin():
                     await guard.scalar(
                         select(CustomerIntent)
-                        .where(CustomerIntent.id == owner_proof.intent_id)
+                        .where(CustomerIntent.id == link_proof.intent_id)
                         .with_for_update()
                     )
                     for n in (1, 2):
-                        tasks.append(asyncio.create_task(confirm_owner()))
+                        tasks.append(asyncio.create_task(verify_link()))
                         observed.append(await blocked(n))
-            statuses = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+            linked_results = await asyncio.wait_for(asyncio.gather(*tasks), 10)
         finally:
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        assert sorted(statuses) == [204, 401], statuses
+        assert sorted(s for s, _ in linked_results) == [200, 401], linked_results
+        assert [a for s, a in linked_results if s == 200] == [old_id], linked_results
         print(
             json.dumps(
                 {
-                    "case": "owner_proof_once",
-                    "statuses": sorted(statuses),
+                    "case": "link_proof_once",
+                    "statuses": sorted(s for s, _ in linked_results),
                     "blocked_workers": observed,
                     "registration_callbacks": len(notifications),
+                }
+            ),
+            flush=True,
+        )
+
+        # One method of each kind. Two email links on two intents, from two browsers of one
+        # Google-only account, finish at the same time. The second must see the first one's
+        # email under the account lock and get 409.
+        async with sessions() as db:
+            async with db.begin():
+                kind_account = (
+                    await resolve_identity(
+                        db, GOOGLE_ISSUER, "kind-race", "kind-race@example.com",
+                        purpose="signin", target=None,
+                    )
+                ).id
+                tokens = [
+                    await issue_session(db, kind_account, NOW, None, method="google")
+                    for _ in (1, 2)
+                ]
+        kind_browsers = [
+            {
+                "csrf": "synthetic-csrf",
+                "customer_flow": f"synthetic-kind-binding-{n}",
+                "customer_session": token,
+            }
+            for n, token in enumerate(tokens)
+        ]
+        kind_proofs = []
+        for n, browser in enumerate(kind_browsers):
+            address = f"kind-{n}@example.com"
+            async with sessions() as db:
+                started = await email_start(
+                    EmailStart(email=address, purpose="link"), request(browser), Response(), db
+                )
+            (message,) = [
+                m for m in runtime.sender.messages if m["intent_id"] == started["intent_id"]
+            ]
+            kind_proofs.append(Verify(intent_id=started["intent_id"], code=message["code"]))
+
+        async def verify_kind(proof, browser):
+            async with sessions() as db:
+                try:
+                    await email_verify(proof, request(browser), Response(), db)
+                    return 200
+                except HTTPException as exc:
+                    return (exc.status_code, exc.detail)
+
+        async def lock_account(account_id):
+            return await guard.scalar(
+                select(PersonalAccount).where(PersonalAccount.id == account_id).with_for_update()
+            )
+
+        tasks, observed = [], []
+        try:
+            async with checks() as guard:
+                async with guard.begin():
+                    await lock_account(kind_account)
+                    pairs = zip(kind_proofs, kind_browsers, strict=True)
+                    for n, (proof, browser) in enumerate(pairs):
+                        tasks.append(asyncio.create_task(verify_kind(proof, browser)))
+                        observed.append(await blocked(n + 1))
+            kind_results = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert sorted(kind_results, key=str) == [(409, "method_already_linked"), 200], kind_results
+        async with checks() as db:
+            emails = await db.scalar(
+                select(func.count())
+                .select_from(CustomerIdentity)
+                .where(
+                    CustomerIdentity.account_id == kind_account,
+                    CustomerIdentity.issuer == EMAIL_ISSUER,
+                )
+            )
+        assert emails == 1, emails
+
+        # The same for two Google identities that link to one email-only account at once.
+        async with sessions() as db:
+            async with db.begin():
+                google_target = (
+                    await resolve_identity(
+                        db, EMAIL_ISSUER, "kind-g@example.com", "kind-g@example.com",
+                        purpose="signin", target=None,
+                    )
+                ).id
+
+        async def link_google(subject):
+            async with sessions() as db:
+                try:
+                    async with db.begin():
+                        await resolve_identity(
+                            db, GOOGLE_ISSUER, subject, f"{subject}@example.com",
+                            purpose="link", target=google_target,
+                        )
+                    return 200
+                except MethodAlreadyLinked:
+                    return 409
+
+        tasks, google_observed = [], []
+        try:
+            async with checks() as guard:
+                async with guard.begin():
+                    await lock_account(google_target)
+                    for n, subject in enumerate(("kind-g-1", "kind-g-2")):
+                        tasks.append(asyncio.create_task(link_google(subject)))
+                        google_observed.append(await blocked(n + 1))
+            google_results = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert sorted(google_results) == [200, 409], google_results
+        async with checks() as db:
+            googles = await db.scalar(
+                select(func.count())
+                .select_from(CustomerIdentity)
+                .where(
+                    CustomerIdentity.account_id == google_target,
+                    CustomerIdentity.issuer == GOOGLE_ISSUER,
+                )
+            )
+        assert googles == 1, googles
+        print(
+            json.dumps(
+                {
+                    "case": "one_method_of_each_kind_race",
+                    "email_statuses": sorted(kind_results, key=str),
+                    "google_statuses": sorted(google_results),
+                    "blocked_workers": observed + google_observed,
                 }
             ),
             flush=True,
@@ -362,20 +515,22 @@ async def exercise(url):
             )
             return sum(ok for _, ok in outcomes)
 
-        # The earlier cases made 8 allowed attempts in this window. The 2 that
-        # concurrent_email_rate refused must not count.
+        # The earlier cases made 9 allowed attempts in this window. The 2 that
+        # concurrent_email_rate refused must not count. A link sends no owner code
+        # since 0.9.0-pilot, so the link case takes one attempt, not two. The kind race
+        # takes two.
         before = await global_count()
-        assert before == 8, before
+        assert before == 9, before
         # One IP sends 40 concurrent attempts. The per-IP limit allows 20, and the 20
         # refused attempts give their global count back.
         flood = await burst([("flood-ip", n) for n in range(40)])
         after_flood = await global_count()
-        assert (flood, after_flood) == (20, 28), (flood, after_flood)
+        assert (flood, after_flood) == (20, 29), (flood, after_flood)
         # 60 other IPs then ask twice each. Demand is over the budget, so the count must
         # end at exactly 100. A lost refund leaves it above 100; a double refund lets more in.
         others = await burst([(f"burst-ip-{n % 60}", 100 + n) for n in range(120)])
         after = await global_count()
-        assert (others, after) == (72, 100), (others, after)
+        assert (others, after) == (71, 100), (others, after)
         print(
             json.dumps(
                 {
@@ -406,8 +561,8 @@ async def exercise(url):
                     return await allow_attempt(db, runtime, "google-ip", None)
 
         async def step_up(number):
-            # Like a link start: the new contact, then the owner contact, in one
-            # transaction. A refused owner call raises, so the whole attempt rolls back.
+            # Two rate checks in one transaction: a new address, then one shared address.
+            # A refused second call raises, so the whole attempt rolls back.
             try:
                 async with sessions() as db:
                     async with db.begin():
@@ -431,8 +586,8 @@ async def exercise(url):
         linked = sum(await asyncio.wait_for(asyncio.gather(*(step_up(n) for n in range(10))), 60))
         after_link = await global_count()
         # 5 sends to one address from 10 new IPs, 20 Google starts from one IP, and
-        # 5 link starts before the owner contact's limit. Each allowed call counts once,
-        # so an allowed link start counts twice. A refused link start leaves no count.
+        # 5 double checks before the shared address's limit. Each allowed call counts once,
+        # so an allowed double check counts twice. A refused one leaves no count.
         assert (address, cold) == (5, 5), (address, cold)
         assert (google, after_google) == (20, 25), (google, after_google)
         assert (linked, after_link) == (5, 35), (linked, after_link)
@@ -532,33 +687,88 @@ INSERT INTO recipe_customer_sessions (token_hash, account_id, authenticated_at, 
   VALUES (encode(sha256('old-token'), 'hex'), '{OLD_ACCOUNT}', {NOW}, {NOW + 3600}, false);
 """
 
+# Two phone-only accounts that linked an email code under 0.10, so their receipts are
+# empty. One waits for deletion. Revision recipe_customer_v4 fills only the active one.
+V3_LINKED = "00000000-0000-4000-8000-000000000101"
+V3_WAITING = "00000000-0000-4000-8000-000000000102"
+V3_ROWS = "".join(
+    f"""
+INSERT INTO user_profiles (user_id, timezone) VALUES ('customer:{account}', 'UTC');
+INSERT INTO recipe_customer_accounts (id, owner_id, status, deletion_requested_at, delete_after)
+  VALUES ('{account}', 'customer:{account}', '{status}', {requested}, {after});
+INSERT INTO recipe_customer_identities (issuer, subject, account_id, contact_email)
+  VALUES ('phone', '+1415555260{n}', '{account}', NULL),
+         ('email-code', 'v3-{n}@example.com', '{account}', 'v3-{n}@example.com');
+INSERT INTO recipe_customer_registrations
+  (event_id, account_id, verified_at, recipient_ref, recipient_email)
+  VALUES ('{account}', '{account}', {NOW}, '{account[:-3]}20{n}', '');
+"""
+    for n, account, status, requested, after in (
+        (1, V3_LINKED, "active", "NULL", "NULL"),
+        (2, V3_WAITING, "pending_deletion", NOW, NOW + 30 * 86400),
+    )
+)
+V3_RECEIPTS = (
+    "SELECT account_id || '=' || recipient_email FROM recipe_customer_registrations"
+    f" WHERE account_id IN ('{V3_LINKED}', '{V3_WAITING}') ORDER BY account_id;"
+)
+V3_CLEANUP = "".join(
+    f"""
+DELETE FROM recipe_customer_registrations WHERE account_id = '{account}';
+DELETE FROM recipe_customer_identities WHERE account_id = '{account}';
+DELETE FROM recipe_customer_accounts WHERE id = '{account}';
+DELETE FROM user_profiles WHERE user_id = 'customer:{account}';
+"""
+    for account in (V3_LINKED, V3_WAITING)
+)
+
 
 async def exercise_deletion(url):
-    """The 0.7.1 account after the upgrade, then phone links, restore, and deletion in races."""
+    """The 0.7.1 account after the upgrade, then races of phone links, restore, deletion, and
+    phone sign-ups."""
     from types import SimpleNamespace
 
     import httpx2
+    from fastapi import HTTPException
     from sqlalchemy.exc import IntegrityError
 
+    from app.customer_methods import flow
     from app.customer_methods.google import GoogleExternal
-    from app.db.customer_models import CustomerIdentity, CustomerSession, PersonalAccount
+    from app.db.customer_models import (
+        CustomerIdentity,
+        CustomerIntent,
+        CustomerRegistration,
+        CustomerSession,
+        PersonalAccount,
+    )
     from app.db.engine import get_db
     from app.db.models import UserProfile
+    from app.routes import customer_account
     from app.services import customer_deletion
     from app.services.customer_identity import (
         DAY,
         EMAIL_ISSUER,
+        GOOGLE_ISSUER,
         PHONE_ISSUER,
         CustomerRuntime,
         RecordingEmailSender,
+        complete_identity,
+        digest,
         issue_session,
         proof_methods,
         resolve_identity,
         session_account,
     )
 
-    engine = create_async_engine(url)
+    def named(name):
+        settings = {"application_name": name, "lock_timeout": "10s"}
+        return create_async_engine(url, connect_args={"server_settings": settings})
+
+    # The deletion code opens its own sessions from `sessions`.
+    engine = named("recipe_deletion_workers")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
+    lockers = named("recipe_lock_workers")
+    racing = async_sessionmaker(lockers, expire_on_commit=False)
 
     async def database():
         async with sessions() as db:
@@ -689,8 +899,637 @@ async def exercise_deletion(url):
             )
         assert live == 1, live
         print(json.dumps({"case": "concurrent_restore", "restored": 1}), flush=True)
+
+        # A link finishes at the same time as other work on its account. Each worker below
+        # runs the shipped `finish` or deletion code in its own transaction.
+        clock["now"] = NOW
+
+        async def link_intent(account_id):
+            intent_id = str(uuid.uuid4())
+            async with sessions() as db, db.begin():
+                db.add(
+                    CustomerIntent(
+                        id=intent_id, kind="google", purpose="link",
+                        binding=digest("synthetic-race-binding"), account_id=account_id,
+                        expires_at=clock["now"] + 600, step_up_verified_at=clock["now"],
+                    )
+                )
+            return intent_id
+
+        async def claim(db, intent_id):
+            # The route's claim: an UPDATE that locks the intent row until the commit.
+            return await db.scalar(
+                update(CustomerIntent)
+                .where(CustomerIntent.id == intent_id, CustomerIntent.consumed.is_(False))
+                .values(consumed=True)
+                .returning(CustomerIntent)
+            )
+
+        async def finish_link(intent_id, token, subject):
+            try:
+                async with racing() as db, db.begin():
+                    intent = await claim(db, intent_id)
+                    done = await flow.finish(
+                        db, runtime, intent, GOOGLE_ISSUER, subject, f"{subject}@example.com",
+                        old_token=token,
+                    )
+                    # A refused proof commits, as in the routes: the intent stays spent.
+                    return "refused" if done is None else "linked"
+            except IntegrityError:
+                # The routes answer 401. The transaction rolled back.
+                return "conflict"
+
+        async def waiting(count, name="recipe_lock_workers"):
+            deadline = asyncio.get_running_loop().time() + 5
+            while asyncio.get_running_loop().time() < deadline:
+                async with sessions() as db:
+                    n = await db.scalar(
+                        text("""SELECT count(*) FROM pg_stat_activity
+                        WHERE application_name = :name AND wait_event_type = 'Lock'
+                        AND cardinality(pg_blocking_pids(pid)) > 0"""),
+                        {"name": name},
+                    )
+                if n >= count:
+                    return n
+                await asyncio.sleep(0.02)
+            raise AssertionError("Expected a blocked lock worker")
+
+        async def googles(account_id):
+            async with sessions() as db:
+                return await db.scalar(
+                    select(func.count())
+                    .select_from(CustomerIdentity)
+                    .where(
+                        CustomerIdentity.account_id == account_id,
+                        CustomerIdentity.issuer == GOOGLE_ISSUER,
+                    )
+                )
+
+        # A sign-in in another tab of the same browser rotates the session that started the
+        # link. The sign-in revokes the old session first and then adds its new session. The
+        # link must not wait for the sign-in while the sign-in waits for the link.
+        rotated = await sign_in("rotate@example.com")
+        async with sessions() as db, db.begin():
+            token = await issue_session(db, rotated, NOW, None, method="email")
+        intent_id = await link_intent(rotated)
+        task = None
+        try:
+            async with racing() as other, other.begin():
+                await other.execute(
+                    update(CustomerSession)
+                    .where(CustomerSession.token_hash == digest(token))
+                    .values(revoked=True)
+                )
+                task = asyncio.create_task(finish_link(intent_id, token, "rotate-sub"))
+                rotation_blocked = await waiting(1)
+                await issue_session(other, rotated, NOW, None, method="email")
+            rotation_result = await asyncio.wait_for(task, 10)
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        # The sign-in ended the session that the link needs, so the link changes nothing.
+        assert rotation_result == "refused", rotation_result
+        assert await googles(rotated) == 0
+        async with sessions() as db:
+            live = await db.scalar(
+                select(func.count())
+                .select_from(CustomerSession)
+                .where(CustomerSession.account_id == rotated, CustomerSession.revoked.is_(False))
+            )
+            assert (await db.get(CustomerIntent, intent_id)).consumed is True
+        assert live == 1, live
+        print(
+            json.dumps(
+                {
+                    "case": "link_and_session_rotation",
+                    "link": rotation_result,
+                    "blocked_workers": rotation_blocked,
+                    "live_sessions": live,
+                }
+            ),
+            flush=True,
+        )
+
+        # Permanent deletion starts while a link holds its intent. Deletion must not take
+        # the account first and then wait for the intent, while the link waits for the account.
+        purged = await sign_in("purge-race@example.com")
+        async with sessions() as db, db.begin():
+            token = await issue_session(db, purged, NOW, None, method="email")
+        intent_id = await link_intent(purged)
+        task = None
+        runtime.grace_days = 0
+        try:
+            async with racing() as link_db:
+                link = await link_db.begin()
+                intent = await claim(link_db, intent_id)
+                # The link checked the account and its session before the deletion request.
+                async with sessions() as db, db.begin():
+                    assert await customer_deletion.request_deletion(db, app, runtime, purged)
+                task = asyncio.create_task(customer_deletion.delete_if_due(app, runtime, purged))
+                purge_blocked = await waiting(1, "recipe_deletion_workers")
+                # The link goes on in the transaction that holds its intent.
+                done = await asyncio.wait_for(
+                    flow.finish(
+                        link_db, runtime, intent, GOOGLE_ISSUER, "purge-sub",
+                        "purge-sub@example.com", old_token=token,
+                    ),
+                    10,
+                )
+                purge_link = "refused" if done is None else "linked"
+                # A refused proof commits, as in the routes: the intent stays spent.
+                await link.commit()
+            purged_now = await asyncio.wait_for(task, 10)
+        finally:
+            runtime.grace_days = 30
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert purge_link == "refused", purge_link
+        assert purged_now is True, purged_now
+        async with sessions() as db:
+            assert await db.get(PersonalAccount, purged) is None
+            assert await db.get(CustomerIntent, intent_id) is None
+        print(
+            json.dumps(
+                {
+                    "case": "link_and_purge",
+                    "link": purge_link,
+                    "deleted": purged_now,
+                    "blocked_workers": purge_blocked,
+                }
+            ),
+            flush=True,
+        )
+
+        async def live_sessions(account_id):
+            async with sessions() as db:
+                return await db.scalar(
+                    select(func.count())
+                    .select_from(CustomerSession)
+                    .where(
+                        CustomerSession.account_id == account_id,
+                        CustomerSession.revoked.is_(False),
+                    )
+                )
+
+        # In another tab of the same browser, a first sign-in with a new Google identity
+        # creates an account, while a link adds the same identity. The sign-in writes the
+        # identity and then ends the browser's old session. The link must take the two rows
+        # in the same order, or each one waits for the other.
+        linking = await sign_in("same-identity@example.com")
+        async with sessions() as db, db.begin():
+            token = await issue_session(db, linking, NOW, None, method="email")
+        intent_id = await link_intent(linking)
+        task = None
+        try:
+            async with racing() as other, other.begin():
+                created = await resolve_identity(
+                    other, GOOGLE_ISSUER, "same-sub", "same-sub@example.com",
+                    purpose="signin", target=None,
+                )
+                task = asyncio.create_task(finish_link(intent_id, token, "same-sub"))
+                identity_blocked = await waiting(1)
+                await issue_session(other, created.id, NOW, token, method="google")
+            identity_result = await asyncio.wait_for(task, 10)
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        # The sign-in won. The link wrote nothing: no identity and no session.
+        assert identity_result in {"conflict", "refused"}, identity_result
+        assert await googles(linking) == 0
+        assert await googles(created.id) == 1
+        assert await live_sessions(linking) == 0
+        assert await live_sessions(created.id) == 1
+        print(
+            json.dumps(
+                {
+                    "case": "link_and_sign_up_of_one_identity",
+                    "link": identity_result,
+                    "blocked_workers": identity_blocked,
+                }
+            ),
+            flush=True,
+        )
+
+        # The link waits for the old session row. The other transaction rolls back after
+        # the intent expired. The link must check its deadlines again after the wait.
+        waited = await sign_in("session-wait@example.com")
+        async with sessions() as db, db.begin():
+            token = await issue_session(db, waited, NOW, None, method="email")
+        intent_id = await link_intent(waited)
+        task = None
+        try:
+            async with racing() as other:
+                held = await other.begin()
+                await other.execute(
+                    update(CustomerSession)
+                    .where(CustomerSession.token_hash == digest(token))
+                    .values(revoked=True)
+                )
+                task = asyncio.create_task(finish_link(intent_id, token, "wait-sub"))
+                wait_blocked = await waiting(1)
+                clock["now"] = NOW + 601
+                await held.rollback()
+            wait_result = await asyncio.wait_for(task, 10)
+        finally:
+            clock["now"] = NOW
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        # The refused link committed its spent intent and nothing else.
+        assert wait_result == "refused", wait_result
+        assert await googles(waited) == 0
+        assert await live_sessions(waited) == 1
+        async with sessions() as db:
+            assert (await db.get(CustomerIntent, intent_id)).consumed is True
+        print(
+            json.dumps(
+                {
+                    "case": "link_waits_past_its_deadline",
+                    "link": wait_result,
+                    "blocked_workers": wait_blocked,
+                    "old_session_live": True,
+                }
+            ),
+            flush=True,
+        )
+
+        # Two text-code sign-ups for one new number: one account, and no orphan rows. Both
+        # transactions look up the number and find no identity before either one inserts.
+        # So the unique key, not the lookup, must stop the second sign-up.
+        both_looked = asyncio.Barrier(2)
+
+        async def phone_sign_up():
+            async with sessions() as db, db.begin():
+                real_get, looked = db.get, []
+
+                async def get_then_wait(entity, ident, **options):
+                    found = await real_get(entity, ident, **options)
+                    if entity is CustomerIdentity and not looked:
+                        looked.append(found)
+                        await asyncio.wait_for(both_looked.wait(), 15)
+                    return found
+
+                db.get = get_then_wait
+                account, event = await complete_identity(
+                    db, runtime, PHONE_ISSUER, "+14155552679", None, purpose="signin", target=None
+                )
+                assert looked == [None], looked
+                return account.id, event
+
+        async def totals():
+            async with sessions() as db:
+                return [
+                    await db.scalar(select(func.count()).select_from(table))
+                    for table in (
+                        PersonalAccount, UserProfile, CustomerRegistration, CustomerIdentity
+                    )
+                ]
+
+        before = await totals()
+        results = await asyncio.gather(phone_sign_up(), phone_sign_up(), return_exceptions=True)
+        refused = [result for result in results if isinstance(result, IntegrityError)]
+        created = [result for result in results if isinstance(result, tuple)]
+        assert len(refused) == 1 and len(created) == 1, results
+        after = await totals()
+        assert [now - prior for now, prior in zip(after, before, strict=True)] == [1, 1, 1, 1]
+        async with sessions() as db:
+            receipt = await db.scalar(
+                select(CustomerRegistration).where(
+                    CustomerRegistration.account_id == created[0][0]
+                )
+            )
+        assert receipt.recipient_email == "" and created[0][1].method == "sms"
+        print(
+            json.dumps({"case": "concurrent_phone_sign_up", "created": 1, "refused": 1}),
+            flush=True,
+        )
+
+        # The phone app confirms a deletion while the purge deletes the same account. The
+        # website asked for the deletion with no grace period first. Both wait for the
+        # deletion intent. Neither may wait for the other, and nothing may fail.
+        # This case proves that the confirm and the purge finish with no deadlock and no
+        # failed purge. It does not prove the lock order: the old order (intent row first,
+        # then the account) also passes, because the purge skips a held account row and
+        # tries again. The unit test of the lock order checks the order itself.
+        clock["now"] = NOW
+        doomed = await sign_in("phone-delete-race@example.com")
+        delete_binding = "synthetic-phone-binding"
+        delete_intent = str(uuid.uuid4())
+        runtime.grace_days = 0
+        async with sessions() as db, db.begin():
+            assert await customer_deletion.request_deletion(db, app, runtime, doomed)
+        # The request uses up open deletion intents, so add the intent after it. Then both
+        # workers wait for the intent row.
+        async with sessions() as db, db.begin():
+            db.add(
+                CustomerIntent(
+                    id=delete_intent, kind="email", purpose="delete",
+                    binding=digest(delete_binding), account_id=doomed,
+                    expires_at=clock["now"] + 600,
+                )
+            )
+
+        async def phone_confirm():
+            try:
+                async with racing() as db, db.begin():
+                    done = await customer_account.finish_deletion(
+                        db, app, runtime, doomed, delete_intent, delete_binding
+                    )
+                    return "already_requested" if done is None else "requested"
+            except HTTPException as error:
+                return f"refused {error.status_code}"
+
+        failures = []
+        real_log = customer_deletion.log
+
+        def recording_log(event, account_id=None, **extra):
+            if event == "customer_deletion_failed":
+                failures.append(extra)
+            real_log(event, account_id, **extra)
+
+        customer_deletion.log = recording_log
+        tasks = []
+        try:
+            async with racing() as holder, holder.begin():
+                # Another request holds the intent row, so both workers queue behind it.
+                await holder.execute(
+                    select(CustomerIntent)
+                    .where(CustomerIntent.id == delete_intent)
+                    .with_for_update()
+                )
+                tasks.append(asyncio.create_task(phone_confirm()))
+                confirm_blocked = await waiting(1)
+                tasks.append(
+                    asyncio.create_task(customer_deletion.delete_if_due(app, runtime, doomed))
+                )
+                purge_blocked = await waiting(1, "recipe_deletion_workers")
+            confirm_result, purged_once = await asyncio.wait_for(asyncio.gather(*tasks), 15)
+            # A purge that found the account row held skips it. The worker tries again.
+            purged_now = purged_once or await customer_deletion.delete_if_due(
+                app, runtime, doomed
+            )
+        finally:
+            customer_deletion.log = real_log
+            runtime.grace_days = 30
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert failures == [], failures
+        # The purge can delete the intent first (403), or the confirm finds the account
+        # already waiting for deletion (already requested).
+        assert confirm_result in {"already_requested", "refused 403"}, confirm_result
+        assert purged_now is True, purged_now
+        async with sessions() as db:
+            assert await db.get(PersonalAccount, doomed) is None
+            assert await db.get(CustomerIntent, delete_intent) is None
+        print(
+            json.dumps(
+                {
+                    "case": "phone_deletion_and_purge",
+                    "confirm": confirm_result,
+                    "deleted": purged_now,
+                    "blocked_workers": [confirm_blocked, purge_blocked],
+                }
+            ),
+            flush=True,
+        )
+
+        # The phone app starts a text-code deletion while another request holds the account
+        # row. The start must commit its rate counters before it waits for the account lock.
+        # Otherwise a text start for another account waits behind it on the shared app cap.
+        from app.customer_methods import sms
+
+        clock["now"] = NOW
+        locked_account = await sign_in("phone-delete-lock@example.com")
+        locked_number, free_number = "+14155552681", "+14155552682"
+        await link_phone(locked_account, locked_number)
+        verifier = sms.FakeSmsVerifier()
+        runtime.sms = sms.SmsProvider(verifier)
+        request = SimpleNamespace(
+            app=app, client=SimpleNamespace(host="203.0.113.7"), headers={}
+        )
+
+        async def phone_delete_start():
+            async with racing() as db:
+                return await sms.start_deletion(
+                    request, db, runtime, binding="synthetic-phone-binding",
+                    account_id=locked_account, number=locked_number,
+                )
+
+        async def other_start():
+            # Another caller's sign-in start counts its own caps, then the shared app cap.
+            async with sessions() as db, db.begin():
+                caps = sms.caller_caps(runtime, "203.0.113.8", free_number, "signin")
+                assert await sms.allow_text(db, runtime, caps, now=runtime.now())
+                return await sms.allow_text(db, runtime, sms.app_cap(runtime), now=runtime.now())
+
+        tasks = []
+        try:
+            async with racing() as holder, holder.begin():
+                await holder.execute(
+                    select(PersonalAccount)
+                    .where(PersonalAccount.id == locked_account)
+                    .with_for_update(key_share=True)
+                )
+                tasks.append(asyncio.create_task(phone_delete_start()))
+                start_blocked = await waiting(1)
+                other_counted = await asyncio.wait_for(other_start(), 3)
+            started_intent = await asyncio.wait_for(tasks[0], 15)
+        finally:
+            runtime.sms = None
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert other_counted is True, other_counted
+        assert [message["number"] for message in verifier.messages] == [locked_number]
+        async with sessions() as db:
+            intent = await db.get(CustomerIntent, started_intent)
+            assert (intent.purpose, intent.account_id) == ("delete", locked_account)
+            assert intent.provider_ref == verifier.messages[0]["reference"]
+        print(
+            json.dumps(
+                {
+                    "case": "phone_deletion_start_and_other_text",
+                    "other_start_waited": False,
+                    "blocked_workers": start_blocked,
+                }
+            ),
+            flush=True,
+        )
+
+        async def phone_sign_up(number):
+            async with sessions() as db, db.begin():
+                account, _ = await complete_identity(
+                    db, runtime, PHONE_ISSUER, number, None, purpose="signin", target=None
+                )
+                return account.id
+
+        async def receipt(account_id):
+            async with sessions() as db:
+                row = await db.scalar(
+                    select(CustomerRegistration).where(
+                        CustomerRegistration.account_id == account_id
+                    )
+                )
+                return row.recipient_email, row.verified_at, row.event_id, row.recipient_ref
+
+        # A phone-only account gets a Google link and an email-code link that finish at the
+        # same time, in two browsers. Both links add their method. The receipt gets exactly
+        # one address: the address of the link that took the account lock first. The second
+        # link changes neither the address nor the time.
+        clock["now"] = NOW
+        both = await phone_sign_up("+14155552691")
+        signed_up = await receipt(both)
+        links = []
+        for kind, issuer, subject, contact in (
+            ("google", GOOGLE_ISSUER, "both-sub", "both-google@example.com"),
+            ("email", EMAIL_ISSUER, "both-code@example.com", "both-code@example.com"),
+        ):
+            async with sessions() as db, db.begin():
+                token = await issue_session(db, both, NOW, None, method="sms")
+                intent_id = str(uuid.uuid4())
+                db.add(
+                    CustomerIntent(
+                        id=intent_id, kind=kind, purpose="link",
+                        binding=digest("synthetic-race-binding"), account_id=both,
+                        expires_at=clock["now"] + 600, step_up_verified_at=clock["now"],
+                    )
+                )
+            links.append((intent_id, token, issuer, subject, contact))
+
+        async def finish_kind(intent_id, token, issuer, subject, contact):
+            async with racing() as db, db.begin():
+                intent = await claim(db, intent_id)
+                done = await flow.finish(
+                    db, runtime, intent, issuer, subject, contact, old_token=token
+                )
+                return "refused" if done is None else "linked"
+
+        async def between_links():
+            # Waits in the lock queue between the two links. So it reads the receipt after
+            # the first link commits and before the second link takes the account lock.
+            async with racing() as db, db.begin():
+                await db.execute(
+                    select(PersonalAccount)
+                    .where(PersonalAccount.id == both)
+                    .with_for_update(key_share=True)
+                )
+                seen = await db.execute(
+                    select(CustomerRegistration.recipient_email, CustomerRegistration.verified_at)
+                    .where(CustomerRegistration.account_id == both)
+                )
+                # A second link that changed the receipt would write this later time.
+                clock["now"] = NOW + 10
+                return tuple(seen.one())
+
+        tasks, observer = [], None
+        try:
+            async with racing() as holder, holder.begin():
+                await holder.execute(
+                    select(PersonalAccount)
+                    .where(PersonalAccount.id == both)
+                    .with_for_update(key_share=True)
+                )
+                # The lock queue is first come, first served: first link, reader, second link.
+                tasks.append(asyncio.create_task(finish_kind(*links[0])))
+                await waiting(1)
+                observer = asyncio.create_task(between_links())
+                await waiting(2)
+                tasks.append(asyncio.create_task(finish_kind(*links[1])))
+                both_blocked = await waiting(3) - 1
+                clock["now"] = NOW + 5
+            first_commit = await asyncio.wait_for(observer, 15)
+            both_results = await asyncio.wait_for(asyncio.gather(*tasks), 15)
+        finally:
+            clock["now"] = NOW
+            started = [task for task in (*tasks, observer) if task is not None]
+            for task in started:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*started, return_exceptions=True)
+        assert both_results == ["linked", "linked"], both_results
+        # After the first commit, the receipt has the first link's address and time.
+        assert first_commit == (links[0][4], NOW + 5), first_commit
+        # The second link finished and changed neither of them. Its IDs stay too.
+        filled = await receipt(both)
+        assert filled[:2] == first_commit, (first_commit, filled)
+        assert signed_up[0] == "" and filled[2:] == signed_up[2:], (signed_up, filled)
+        print(
+            json.dumps(
+                {
+                    "case": "two_email_links_of_a_phone_only_account",
+                    "links": both_results,
+                    "addresses_on_receipt": 1,
+                    "blocked_workers": both_blocked,
+                }
+            ),
+            flush=True,
+        )
+
+        # Revision recipe_customer_v4 runs while a deletion request holds an account that it
+        # would fill. Under 0.10, a link left both receipts empty. The migration waits for the
+        # account lock, finds the account waiting for deletion, and skips it. It fills the
+        # other account. A second run changes nothing.
+        migration = receipts_migration()
+        old_link = await phone_sign_up("+14155552692")
+        held = await phone_sign_up("+14155552693")
+        async with sessions() as db, db.begin():
+            for account_id, address in (
+                (old_link, "old-link@example.com"),
+                (held, "held@example.com"),
+            ):
+                db.add(
+                    CustomerIdentity(
+                        issuer=EMAIL_ISSUER, subject=address, account_id=account_id,
+                        contact_email=address,
+                    )
+                )
+        before = await receipt(old_link)
+
+        async def run_migration(at):
+            async with lockers.connect() as conn:
+                filled = await conn.run_sync(lambda sync: migration.fill_receipts(sync, at))
+                await conn.commit()
+                return filled
+
+        task = None
+        try:
+            async with racing() as holder, holder.begin():
+                # The deletion request locks the account and ends its sessions.
+                assert await customer_deletion.request_deletion(holder, app, runtime, held)
+                task = asyncio.create_task(run_migration(NOW + 100))
+                migration_blocked = await waiting(1)
+            first_run = await asyncio.wait_for(task, 15)
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        second_run = await run_migration(NOW + 200)
+        assert (first_run, second_run) == (1, 0), (first_run, second_run)
+        assert await receipt(old_link) == ("old-link@example.com", NOW + 100, *before[2:])
+        assert (await receipt(held))[:2] == ("", NOW)
+        async with sessions() as db:
+            assert (await db.get(PersonalAccount, held)).status == "pending_deletion"
+        print(
+            json.dumps(
+                {
+                    "case": "receipts_migration_and_deletion_request",
+                    "filled": first_run,
+                    "held_account": "pending_deletion, receipt empty",
+                    "second_run_filled": second_run,
+                    "blocked_workers": migration_blocked,
+                }
+            ),
+            flush=True,
+        )
     finally:
         await engine.dispose()
+        await lockers.dispose()
 
 
 def main():
@@ -846,7 +1685,12 @@ def main():
                     ]
                 )
 
-            for args in (["upgrade", "recipe_customer_v2"], ["upgrade", "head"], ["check"]):
+            for args in (
+                ["upgrade", "recipe_customer_v2"],
+                ["upgrade", "recipe_customer_v3"],
+                ["upgrade", "head"],
+                ["check"],
+            ):
                 result = command(
                     [sys.executable, "-m", "alembic", "-c", "app/db/migrations/alembic.ini", *args],
                     env=env,
@@ -855,6 +1699,13 @@ def main():
                 print("alembic " + " ".join(args) + ": PASS " + result, flush=True)
                 if args[-1] == "recipe_customer_v2":
                     sql(OLD_ROWS)
+                if args[-1] == "recipe_customer_v3":
+                    sql(V3_ROWS)
+                if args[-1] == "head":
+                    receipts = sql(V3_RECEIPTS).splitlines()
+                    assert receipts == [f"{V3_LINKED}=v3-1@example.com", f"{V3_WAITING}="], receipts
+                    print("recipe_customer_v4 fills the active receipt only: PASS", flush=True)
+                    sql(V3_CLEANUP)
             asyncio.run(exercise_deletion(url))
             downgrade = [
                 sys.executable, "-m", "alembic", "-c", "app/db/migrations/alembic.ini",

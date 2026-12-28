@@ -238,6 +238,20 @@ index f5a1223..d45d8c4 100644
      ],
      "experiments": {
        "typedRoutes": true
+diff --git a/client/e2e/a11y.e2e.ts b/client/e2e/a11y.e2e.ts
+index 1add2e3..b856dd7 100644
+--- a/client/e2e/a11y.e2e.ts
++++ b/client/e2e/a11y.e2e.ts
+@@ -211,7 +211,8 @@ test.describe("keyboard", () => {
+     }
+
+     await page.goto("/login");
+-    await expectFocusChange(page, page.getByRole("button", { name: "Sign in with Google" }));
++    // customer-auth: on the website, the owner's Google sign-in is a link under the customer form.
++    await expectFocusChange(page, page.getByRole("button", { name: "App owner? Sign in" }));
+
+     await page.goto("/no-such-page");
+     await expectFocusChange(page, page.getByRole("main").getByRole("link"));
 diff --git a/client/package.json b/client/package.json
 index 6255318..e7981ee 100644
 --- a/client/package.json
@@ -376,18 +390,19 @@ index a547cc2..1f7a6ca 100644
          <Link href="/home" asChild>
            <Button>
 diff --git a/client/src/app/login.tsx b/client/src/app/login.tsx
-index cdc9b97..af6909a 100644
+index cdc9b97..1aef3eb 100644
 --- a/client/src/app/login.tsx
 +++ b/client/src/app/login.tsx
-@@ -14,6 +14,7 @@ import { APP_NAME } from "@/app-info";
+@@ -14,6 +14,8 @@ import { APP_NAME } from "@/app-info";
  import { Button } from "@/components/button";
  import { Page } from "@/components/page";
  import { Text } from "@/components/text";
 +import { CustomerAuth } from "@/recipes/customer-auth/CustomerAuth";
++import { LEAVE_TIMEOUT_MS, takeRedirectLock, useRedirectLocked } from "@/recipes/customer-auth/redirect-lock";
  import { safeNextPath, SignInError, useSession, type SessionStatus } from "@/session";
  import { isServerPath, openServerPage } from "@/session/server-page";
 
-@@ -53,11 +54,12 @@ export function messageFor(code: string | undefined, status: SessionStatus): str
+@@ -53,11 +55,19 @@ export function messageFor(code: string | undefined, status: SessionStatus): str
 
  export default function Login() {
    usePageView("/login");
@@ -398,16 +413,97 @@ index cdc9b97..af6909a 100644
    const [failure, setFailure] = useState<string | undefined>();
    const next = safeNextPath(typeof params.next === "string" ? params.next : undefined);
 +  const customerNext = params.next === next ? next : undefined;
++  // customer-auth: the customer form shows unless the session check runs or Google is not set up.
++  const customerForm = status !== "loading" && status !== "not_configured";
++  // On the website, the customer form comes first. The owner's Google sign-in is then a small
++  // link under it, so two Google buttons never sit side by side.
++  const ownerLink = customerForm && Platform.OS === "web";
++  // customer-auth: one Google or Apple redirect at a time on the page, the owner's included.
++  const redirectLocked = useRedirectLocked();
 
    if (status === "signed_in") {
      // The backend can send a browser here with a server page as `next`, such
-@@ -109,6 +111,9 @@ export default function Login() {
-         <Text className="text-signin-ink">Sign in with Google</Text>
-       </Button>
-       <Text variant="small">Use a Google account approved by the app operator.</Text>
+@@ -69,11 +79,18 @@ export default function Login() {
+   const message = messageFor(failure ?? (typeof params.error === "string" ? params.error : undefined), status);
+
+   async function start() {
++    const release = takeRedirectLock();
++    if (!release) return;
+     setBusy(true);
+     setFailure(undefined);
+     try {
+       await signIn(next);
++      // The website leaves for Google now. If it stays, the page gets its lock back later.
++      // In the phone app, the sign-in returns when it ends, also after a cancel.
++      if (Platform.OS === "web") setTimeout(release, LEAVE_TIMEOUT_MS);
++      else release();
+     } catch (error) {
++      release();
+       setFailure(error instanceof SignInError && error.code === "unreachable" ? "unreachable" : "login_failed");
+     } finally {
+       setBusy(false);
+@@ -89,26 +106,44 @@ export default function Login() {
+           <Text className="text-danger">{message}</Text>
+         </View>
+       ) : null}
+-      <Button
+-        variant="secondary"
+-        onPress={start}
+-        disabled={busy || status === "loading" || status === "not_configured"}
+-        aria-busy={busy}
+-        className="border-signin-border bg-signin-bg"
+-      >
+-        {/* Decorative: the button text names the action. The size is an
+-            explicit style: React Native Web ignores a className size on
+-            Image, so the 78 px source showed at full size. 20 px is the
+-            Google brand mark size, not a theme value. */}
+-        <Image
+-          source={require("../../assets/google-g.png")}
+-          alt=""
+-          aria-hidden
+-          style={{ width: 20, height: 20 }}
+-        />
+-        <Text className="text-signin-ink">Sign in with Google</Text>
+-      </Button>
+-      <Text variant="small">Use a Google account approved by the app operator.</Text>
++      {ownerLink ? null : (
++        <>
++          <Button
++            variant="secondary"
++            onPress={start}
++            disabled={busy || redirectLocked || status === "loading" || status === "not_configured"}
++            aria-busy={busy}
++            className="border-signin-border bg-signin-bg"
++          >
++            {/* Decorative: the button text names the action. The size is an
++                explicit style: React Native Web ignores a className size on
++                Image, so the 78 px source showed at full size. 20 px is the
++                Google brand mark size, not a theme value. */}
++            <Image
++              source={require("../../assets/google-g.png")}
++              alt=""
++              aria-hidden
++              style={{ width: 20, height: 20 }}
++            />
++            <Text className="text-signin-ink">Sign in with Google</Text>
++          </Button>
++          <Text variant="small">Use a Google account approved by the app operator.</Text>
++        </>
++      )}
 +      {/* customer-auth: the iOS build can show the Apple button only. A
 +          successful sign-in refreshes the session, and the redirect above opens `next`. */}
-+      {status !== "loading" && status !== "not_configured" ? <CustomerAuth onAuthenticated={refresh} next={customerNext} /> : null}
++      {customerForm ? <CustomerAuth onAuthenticated={refresh} next={customerNext} /> : null}
++      {ownerLink ? (
++        <Button
++          variant="ghost"
++          onPress={start}
++          disabled={busy || redirectLocked}
++          aria-busy={busy}
++          className="self-start"
++        >
++          <Text variant="small">App owner? Sign in</Text>
++        </Button>
++      ) : null}
      </Page>
    );
  }

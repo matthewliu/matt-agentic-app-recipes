@@ -37,6 +37,10 @@ guide = "pnpm --filter client typecheck"
 run = "pnpm --filter client typecheck"
 
 [[verify]]
+guide = "pnpm --filter client lint"
+run = "pnpm --filter client lint"
+
+[[verify]]
 guide = "pnpm --filter client test --runInBand"
 run = "pnpm --filter client test --runInBand"
 

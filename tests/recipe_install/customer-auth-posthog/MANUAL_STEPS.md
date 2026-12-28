@@ -12,13 +12,14 @@ Install customer-auth first. Install PostHog second. Use one migration chain.
 | `app/routes/auth.py` | Accept `auth_method` `customer` in the session route. Route logout through `customer_auth.logout` for a customer session or a restore offer. |
 | `app/routes/cli_login.py` | Add `customer` to the `app.auth` import. Call `customer.reject_session(claims)` first in `list_keys` and `revoke_key`. |
 | `client/app.json` | Register the Expo localization plugin and turn off the iOS notification-open hook. |
+| `client/e2e/a11y.e2e.ts` | Look for the "App owner? Sign in" link on the web sign-in screen. |
 | `client/package.json` | Record the pinned PostHog SDKs, `expo-apple-authentication`, and the Expo dependency versions for this host. |
 | `client/src/analytics/page-view.ts` | Add `"/account"` to `PageLabel`. |
 | `client/src/analytics/page-view.web.ts` | Preserve the Account label and use the PostHog tracker. |
 | `client/src/app/(app)/home.tsx` | Add an "Account" link before the sign-out button. |
 | `client/src/app/_layout.tsx` | Mount the native analytics boundary inside the session provider. |
 | `client/src/app/index.tsx` | Mark the public web replay area. |
-| `client/src/app/login.tsx` | Import `CustomerAuth`, take `refresh` from `useSession()`, and render the form under the Google button unless the status is `loading` or `not_configured`. Pass `customerNext` only when the query contains a valid path. |
+| `client/src/app/login.tsx` | Import `CustomerAuth` and take `refresh` from `useSession()`. Render the form unless the status is `loading` or `not_configured`. On the web, the form then replaces the owner's Google button, and an "App owner? Sign in" link goes under the form. `start()` takes the page's redirect lock from `redirect-lock.ts`, and the link and the owner button are disabled while the lock is held. Pass `customerNext` only when the query contains a valid path. |
 | `client/src/session/provider.web.tsx` | Clear the web analytics identity at sign-out. |
 | `client/tests/analytics.test.web.ts` | Stub the PostHog path in the Umami tests. |
 | `config/app.toml` | Select PostHog with a blank token and native replay disabled. |

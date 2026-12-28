@@ -14,6 +14,10 @@ guide = "pnpm --filter client typecheck"
 run = "pnpm --filter client typecheck"
 
 [[verify]]
+guide = "pnpm --filter client lint"
+run = "pnpm --filter client lint"
+
+[[verify]]
 guide = "pnpm --filter client test --runInBand"
 run = "pnpm --filter client test --runInBand"
 
@@ -22,5 +26,5 @@ guide = "pnpm --filter client export:web"
 run = "pnpm --filter client export:web"
 
 [components]
-customer-auth = "f3a4e06b620415e2a76321e90e1aa1f9585dd97cc15d3610f972eec84f0c5c5a"
+customer-auth = "5f7d72300eb5861b2b64693765471b67d1cacb42ffcecddf593103082d96eb5e"
 stripe-checkout = "fea640f98bc674072fc3ff43c05bca64e919d6495809b0da7cacd12e2b0d2ed0"

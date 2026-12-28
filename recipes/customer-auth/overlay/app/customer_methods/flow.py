@@ -2,7 +2,8 @@
 
 import asyncio
 import inspect
-import secrets
+import logging
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Literal
@@ -15,30 +16,27 @@ from sqlalchemy import update
 
 from app.auth import customer
 from app.auth.middleware import client_ip
-from app.db.customer_models import CustomerIdentity, CustomerIntent
+from app.db.customer_models import CustomerIntent
 from app.services.customer_identity import (
     ACTIVE,
     CODE_TTL,
-    FRESH_SECONDS,
-    GOOGLE_ISSUER,
     RESTORE_TTL,
     VerifiedRegistration,
     allow_attempt,
     complete_identity,
     digest,
+    has_method,
     has_owner_proof,
     issue_session,
-    linked_identities,
-    proof_methods,
-    verified_contact,
+    lock_account,
+    revoke_live_session,
 )
 
 # Session key for the path to open after a redirect sign-in, and the intent it belongs to.
 NEXT = "customer_next"
 GENERIC_START = "If this request can continue, a code will arrive."
-# These methods link with a fresh sign-in as owner proof. Email and Google linking
-# ask for a code from the account's own email instead. See also `google_proves_owner`.
-SESSION_PROOF_KINDS = frozenset({"apple", "sms"})
+INTENT_ID = re.compile(r"[0-9a-f-]{36}")
+logger = logging.getLogger(__name__)
 
 
 class Start(BaseModel):
@@ -114,23 +112,12 @@ async def admitted(request, config):
         return False
 
 
-async def owner_contact(request, db, config, account_id):
-    contact = await verified_contact(db, account_id, app_verified=True)
-    if contact:
-        return contact
-    if config.mode == "sandbox":
-        # Only the inbox explicitly prebound to the operator can step up Google-first:
-        # the account must be the one the operator's Google identity signs in to.
-        identity = await db.get(CustomerIdentity, (GOOGLE_ISSUER, config.allowed_google_subject))
-        if identity and identity.account_id == account_id:
-            return config.allowed_email
-    return None
-
-
 async def require_owner_proof(request, db, config) -> None:
-    """Raise 403 `owner_proof_required` unless this browser signed in just now.
+    """Raise 403 `owner_proof_required` unless this browser proves the owner now.
 
-    A host Google session is no customer sign-in, so it is refused too.
+    The proof is a customer session that signed in within `config.fresh_seconds` with
+    any method that is linked to the account and on. A host Google session is no
+    customer sign-in, so it is refused too.
     """
     value = await customer.current_account(
         db, request.session.get(customer.TOKEN, ""), config.now()
@@ -139,39 +126,38 @@ async def require_owner_proof(request, db, config) -> None:
         raise HTTPException(403, "owner_proof_required")
 
 
-async def google_proves_owner(request, db, config) -> bool:
-    """Whether a fresh Google sign-in replaces the owner code of an email link.
+async def require_new_kind(request, db, config, kind: str) -> None:
+    """Raise 409 `method_already_linked` when the account already has a method of this kind.
 
-    It does so only for an account with Google and no email-code sign-in, because nothing
-    else can receive an owner code there. A host Google session never counts.
-
-    Raise 403 when such a customer must sign in with Google again: `google_proof_required`
-    when the account also has Apple, because a fresh Apple sign-in is an owner proof for
-    other steps and not for this one, and else `owner_proof_required`.
+    Call it after `require_owner_proof`. The check does not read the address, so the
+    reply does not depend on it. `_resolve` checks again at the finish.
     """
-    if not customer.has_session(request):
-        return False
     account = await customer.context(request, db, config)
-    if await owner_contact(request, db, config, account.id):
-        return False
-    if GOOGLE_ISSUER not in {i.issuer for i in await linked_identities(db, account.id)}:
-        return False
-    value = await customer.current_account(
-        db, request.session.get(customer.TOKEN, ""), config.now()
+    if await has_method(db, account.id, kind):
+        raise HTTPException(409, "method_already_linked")
+
+
+def record_owner_proof(config, intent) -> None:
+    """Stamp a link intent with the time of its owner proof.
+
+    Call it after `require_owner_proof`. The intent expires ten minutes after its start
+    (`CODE_TTL`). `valid_target`, and `finish` after its account lock, also refuse it
+    later than `config.fresh_seconds` after this time. So the link must finish within
+    the shorter of the two times.
+    """
+    if intent.purpose == "link":
+        intent.step_up_verified_at = config.now()
+
+
+def link_proof_current(config, intent, now: int) -> bool:
+    """Whether the owner proof of a link intent is still inside the owner-proof window."""
+    return (
+        intent.step_up_verified_at is not None
+        and 0 <= now - intent.step_up_verified_at <= config.fresh_seconds
     )
-    if value is None:
-        # The session or the account ended after the first check.
-        raise HTTPException(401, "verification_failed")
-    session = value[1]
-    if session.method != "google" or not await has_owner_proof(db, config, session):
-        only_google = await proof_methods(db, account.id) == {"google"}
-        raise HTTPException(
-            403, "owner_proof_required" if only_google else "google_proof_required"
-        )
-    return True
 
 
-async def valid_target(request, db, config, intent, *, require_step_up=True):
+async def valid_target(request, db, config, intent):
     if intent.purpose == "signin":
         return True
     try:
@@ -180,47 +166,23 @@ async def valid_target(request, db, config, intent, *, require_step_up=True):
         return False
     if account.id != intent.account_id:
         return False
-    if intent.purpose == "link":
-        if intent.kind not in SESSION_PROOF_KINDS:
-            contact = await owner_contact(request, db, config, account.id)
-            # Neither side has a contact when a Google sign-in proved the owner. An email
-            # that was linked since then ends that proof.
-            if contact != intent.step_up_contact:
-                return False
-            if contact is None and (intent.kind != "email" or intent.step_up_verified_at is None):
-                return False
-            if contact is not None and not config.permits_email(contact):
-                return False
-        if require_step_up and (
-            intent.step_up_verified_at is None
-            or not 0 <= config.now() - intent.step_up_verified_at <= FRESH_SECONDS
-        ):
-            return False
+    if intent.purpose == "link" and not link_proof_current(config, intent, config.now()):
+        return False
     return True
 
 
-async def prepare_step_up(request, db, config, intent, *, now, session_proof=False):
-    if intent.purpose != "link":
-        return None
-    if session_proof or intent.kind in SESSION_PROOF_KINDS:
-        # The caller checked the fresh sign-in. The customer has five more minutes.
-        intent.step_up_verified_at = config.now()
-        return None
-    contact = await owner_contact(request, db, config, intent.account_id)
-    if not contact or not config.permits_email(contact):
-        raise HTTPException(401, "verification_failed")
-    code = f"{secrets.randbelow(100000000):08d}"
-    if not await allow_attempt(db, config, client_ip(request), contact, now=now):
-        raise HTTPException(429, "try_later")
-    intent.step_up_contact = contact
-    intent.step_up_hash = config.mac(f"owner:{intent.id}:{code}")
-    return {"recipient": contact, "code": code, "intent_id": intent.id + ":owner"}
+async def spend_intent(db, intent_id, *, attempt=False) -> None:
+    """Use up an intent in a new transaction. With `attempt`, also count one attempt.
 
-
-async def spend_intent(db, intent_id) -> None:
+    A verification whose transaction rolled back calls it with `attempt`, so a repeat of
+    the same code is refused as spent, and the attempt still counts.
+    """
+    values = {"consumed": True}
+    if attempt:
+        values["attempts"] = CustomerIntent.attempts + 1
     async with db.begin():
         await db.execute(
-            update(CustomerIntent).where(CustomerIntent.id == intent_id).values(consumed=True)
+            update(CustomerIntent).where(CustomerIntent.id == intent_id).values(**values)
         )
 
 
@@ -246,8 +208,9 @@ async def start_redirect(request, db, config, data: RedirectStart, kind: str) ->
     async with db.begin():
         if data.purpose != "signin":
             await customer.authenticate(request, db, config)
-        if data.purpose == "link" and kind in SESSION_PROOF_KINDS:
+        if data.purpose == "link":
             await require_owner_proof(request, db, config)
+            await require_new_kind(request, db, config, kind)
         # The rate row before the identity row, in the same order as email_start,
         # so two start requests for one new host user cannot deadlock. One clock
         # reading for every rate check in this request.
@@ -263,10 +226,8 @@ async def start_redirect(request, db, config, data: RedirectStart, kind: str) ->
             account_id=target,
             expires_at=config.now() + CODE_TTL,
         )
-        owner_message = await prepare_step_up(request, db, config, intent, now=now)
+        record_owner_proof(config, intent)
         db.add(intent)
-    if not await deliver(db, config, intent_id, [owner_message]):
-        raise HTTPException(401, "verification_failed")
     # Only a sign-in returns to `next`, and only from this intent's callback. The host's
     # `safe_next` check keeps it on this app; a path it would change is ignored. A path
     # with non-ASCII text is ignored too, because JSON escaping can make the cookie too
@@ -308,7 +269,78 @@ async def finish(
 
     For an account that waits for deletion, a sign-in gets a restore token. That
     token opens no route except the restore.
+
+    A link is no sign-in. Its new session keeps the sign-in time and method of the
+    session that started it, so a link never renews the owner proof. Raise
+    MethodAlreadyLinked for a link of a kind that the account already has.
     """
+    if intent.purpose != "link":
+        return await _complete(
+            db, config, intent, issuer, subject, contact, old_token, private_relay
+        )
+    # Lock the account before any other read: a read flushes the intent's pending
+    # update (`lock_account`).
+    locked = await lock_account(db, intent.account_id)
+    now = config.now()
+    # The lock can wait for a long time. Check the account and the deadlines of
+    # `valid_target` again before any write.
+    if (
+        locked is None
+        or locked.status != ACTIVE
+        or intent.expires_at <= now
+        or not link_proof_current(config, intent, now)
+    ):
+        return None
+    # The caller commits a refused proof, so that the intent stays spent. A savepoint
+    # undoes the link's own writes when it is refused.
+    savepoint = await db.begin_nested()
+    done = await _link(db, config, intent, issuer, subject, contact, old_token, private_relay)
+    if done is None:
+        await savepoint.rollback()
+    else:
+        await savepoint.commit()
+    return done
+
+
+async def _link(db, config, intent, issuer, subject, contact, old_token, private_relay):
+    """Write the new identity, then end the old session and open the new one."""
+    account, event = await complete_identity(
+        db,
+        config,
+        issuer,
+        subject,
+        contact,
+        purpose="link",
+        target=intent.account_id,
+        private_relay=private_relay,
+    )
+    if account is None:
+        return None
+    # A first sign-in in another tab of this browser writes its identity and then ends
+    # the old session. The link takes the two rows in the same order, so neither waits
+    # for the other. One UPDATE checks and ends the session. If a sign-in in another tab
+    # or a logout ended it first, the link stops and changes nothing.
+    signed_in = await revoke_live_session(db, account.id, old_token or "")
+    if signed_in is None:
+        return None
+    authenticated_at, method, session_expires_at = signed_in
+    # The UPDATE can wait for another transaction. Check every deadline again after it.
+    now = config.now()
+    if (
+        session_expires_at <= now
+        or intent.expires_at <= now
+        or not link_proof_current(config, intent, now)
+    ):
+        return None
+    token = await issue_session(
+        db, account.id, now, None, method=method, authenticated_at=authenticated_at
+    )
+    return Completed(account.id, account.owner_id, token, event)
+
+
+async def _complete(
+    db, config, intent, issuer, subject, contact, old_token, private_relay
+) -> Completed | None:
     account, event = await complete_identity(
         db,
         config,
@@ -357,6 +389,54 @@ async def respond_to_redirect(request, config, intent_id, done: Completed, purpo
         # The sign-in form offers the restore. `next` still applies after it.
         query = {"restore": done.restore_until, **({"next": destination} if destination else {})}
         destination = f"/login?{urlencode(query)}"
-    elif purpose == "reauth" or (purpose == "link" and kind in SESSION_PROOF_KINDS):
+    elif purpose in {"link", "reauth"}:
         destination = config.account_path
     return private(RedirectResponse(destination or config.success_path, status_code=303))
+
+
+async def refuse_callback(
+    request, db, config, kind: str, intent_id: str, reason: str, *, purpose=None,
+    json_error=(401, "verification_failed"), **facts
+):
+    """Answer a Google or Apple callback that did not sign in.
+
+    The log line names the reason and plain facts: no code, token, email address, or
+    phone number. It is a warning for an intent of this browser, and info for a stray or
+    replayed callback. A browser flow (a runtime with `success_path`) returns to a page
+    that shows a plain message: the login screen for a sign-in, else the account screen.
+    The login screen keeps the sign-in's checked `next` path, so a new try returns there.
+    Without `success_path`, the answer stays JSON: `json_error`, by default
+    `401 verification_failed`.
+    """
+    pending = None
+    if INTENT_ID.fullmatch(intent_id):
+        # Only an intent of this browser picks the page. Another browser's intent says nothing.
+        row = await db.get(CustomerIntent, intent_id)
+        binding = request.session.get(customer.FLOW, "")
+        if row is not None and binding and row.binding == digest(binding):
+            pending = row
+        if purpose is None:
+            purpose = pending.purpose if pending is not None else None
+            facts.setdefault("intent_found", row is not None)
+            facts.setdefault("same_browser", pending is not None)
+            if pending is not None:
+                facts.setdefault("consumed", pending.consumed)
+                facts.setdefault("expired", pending.expires_at <= config.now())
+    detail = " ".join(f"{key}={value}" for key, value in sorted(facts.items()))
+    logger.log(
+        logging.WARNING if pending is not None else logging.INFO,
+        "customer_callback_refused method=%s reason=%s purpose=%s %s",
+        kind, reason, purpose or "unknown", detail,
+    )
+    if config.success_path is None:
+        raise HTTPException(*json_error)
+    if purpose in {"link", "reauth"}:
+        return private(
+            RedirectResponse(f"{config.account_path}?error=signin_failed", status_code=303)
+        )
+    query = {"error": "signin_failed"}
+    saved = request.session.get(NEXT)
+    if pending is not None and isinstance(saved, dict) and saved.get("intent") == intent_id:
+        # The path that `start_redirect` checked and bound to this intent of this browser.
+        query["next"] = saved["path"]
+    return private(RedirectResponse(f"/login?{urlencode(query)}", status_code=303))

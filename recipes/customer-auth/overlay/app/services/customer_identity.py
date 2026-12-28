@@ -53,6 +53,9 @@ class CustomerSettings(FileConfigSettings):
     allowed_phone_number: str | None = None
     # Days between a deletion request and permanent deletion. 0 deletes at once.
     deletion_grace_days: int = 30
+    # Minutes after a sign-in in which the customer can add a method or delete the
+    # account. Any linked method counts. 1 to 60.
+    owner_proof_minutes: int = 15
     # Two-letter country codes that can get a text.
     sms_countries: list[str] = ["US", "CA"]
     sms_verify_service_sid: str = ""
@@ -60,6 +63,10 @@ class CustomerSettings(FileConfigSettings):
     sms_daily_per_number: int = 5
     sms_daily_per_ip: int = 20
     sms_daily_global: int = 200
+    # A text code to a number with no account creates an account. Off by default.
+    sms_signup: bool = False
+    # Sign-up texts in one UTC day, for the whole app. They also count for the caps above.
+    sms_daily_signups: int = 50
     apple_team_id: str = ""
     apple_key_id: str = ""
     # The website's client ID. Empty turns the website's Apple button off.
@@ -79,6 +86,9 @@ GOOGLE_ISSUER = "https://accounts.google.com"
 EMAIL_ISSUER = "email-code"
 APPLE_ISSUER = "https://appleid.apple.com"
 PHONE_ISSUER = "phone"
+# The methods that create an account on a first sign-in. A text code does so only with
+# `sms_signup`.
+SIGNUP_METHODS = frozenset({"email", "google", "apple"})
 METHOD_BY_ISSUER = {
     EMAIL_ISSUER: "email",
     GOOGLE_ISSUER: "google",
@@ -86,6 +96,7 @@ METHOD_BY_ISSUER = {
     PHONE_ISSUER: "sms",
 }
 METHODS = frozenset(METHOD_BY_ISSUER.values())
+ISSUER_BY_METHOD = {method: issuer for issuer, method in METHOD_BY_ISSUER.items()}
 ACTIVE = "active"
 PENDING_DELETION = "pending_deletion"
 # Every customer account's owner ID is `customer:<account id>`. Host users have
@@ -112,8 +123,34 @@ class AccountPendingDeletion(LookupError):
     """The customer asked to delete this account. Only a restore opens it again."""
 
 
+class MethodAlreadyLinked(Exception):
+    """A link of a method kind that the account already has.
+
+    An account has at most one method of each kind: one email, one Google identity, one
+    Apple identity, and one phone number. A link of the same identity again is refused too.
+    """
+
+
+async def has_method(db, account_id: str, method: str) -> bool:
+    """Whether the account has a linked method of this kind."""
+    return (
+        await db.scalar(
+            select(CustomerIdentity.subject)
+            .where(
+                CustomerIdentity.account_id == account_id,
+                CustomerIdentity.issuer == ISSUER_BY_METHOD[method],
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 CODE_TTL = 600
-FRESH_SECONDS = 300
+# The default owner proof window. `CustomerRuntime.fresh_seconds` is the value in use.
+FRESH_SECONDS = 15 * 60
+MIN_FRESH_SECONDS = 60
+MAX_FRESH_SECONDS = 60 * 60
 SESSION_TTL = 8 * 60 * 60
 RESTORE_TTL = 600
 DAY = 24 * 60 * 60
@@ -148,6 +185,9 @@ class VerifiedRegistration:
     owner_id: str
     verified_at: int
     recipient_ref: str
+    # The method of the sign-up: email, google, apple, or sms. After an `sms` sign-up the
+    # account has no email address, and the receipt's `recipient_email` is empty.
+    method: str | None = None
 
 
 @dataclass(frozen=True)
@@ -177,7 +217,8 @@ class MethodProvider:
 class CustomerRuntime:
     origin: str
     pepper: bytes
-    sender: CodeSender
+    # Sends email codes. Required only while the email method is on.
+    sender: CodeSender | None = None
     google: MethodProvider | None = None
     clock: object = time.time
     mode: str = "synthetic"
@@ -189,7 +230,7 @@ class CustomerRuntime:
     sms: MethodProvider | None = None
     methods: frozenset[str] = frozenset({"email", "google"})
     grace_days: int = 30
-    # The path of the account screen. Reauthentication and Apple linking return to it.
+    # The path of the account screen. Reauthentication and Google or Apple linking return to it.
     account_path: str = "/account"
     # Each runs inside the transaction that deletes the account. See RECIPE.md.
     on_delete: tuple[Callable[[AsyncSession, DeletedAccount], Awaitable[None]], ...] = ()
@@ -197,6 +238,10 @@ class CustomerRuntime:
     keep_profile: bool = False
     allowed_apple_subject: str | None = None
     allowed_phone_number: str | None = None
+    # Seconds after a sign-in in which the browser session proves the owner. A link
+    # must also finish within this time after it starts, and its intent expires
+    # `CODE_TTL` (ten minutes) after the start. So the shorter of the two applies.
+    fresh_seconds: int = FRESH_SECONDS
 
     def __post_init__(self):
         self.validate()
@@ -205,9 +250,10 @@ class CustomerRuntime:
         from urllib.parse import urlsplit
 
         p = urlsplit(self.origin)
+        email = "email" in self.methods
         if (
             len(self.pepper) < 32
-            or not callable(getattr(self.sender, "send_code", None))
+            or (email and not callable(getattr(self.sender, "send_code", None)))
             or not self._providers_ok()
             or p.path
             or p.query
@@ -221,10 +267,16 @@ class CustomerRuntime:
             )
         ):
             raise ValueError("Invalid customer runtime")
+        if not self.methods & SIGNUP_METHODS and not getattr(self.sms, "signup", False):
+            # "Text code only" needs sign-up, or no person could ever get an account.
+            raise ValueError(
+                'No enabled method can create an account: with methods = ["sms"], '
+                "set sms_signup = true"
+            )
         if self.mode not in {"synthetic", "sandbox", "public"}:
             raise ValueError("Invalid customer mode")
         if self.mode == "synthetic" and (
-            not isinstance(self.sender, RecordingEmailSender)
+            (email and not isinstance(self.sender, RecordingEmailSender))
             or not all(provider.synthetic for provider in self._providers())
         ):
             raise ValueError("Synthetic mode requires a recording sender and test providers")
@@ -234,17 +286,18 @@ class CustomerRuntime:
             and not all(provider.synthetic for provider in self._providers())
         ):
             raise ValueError("Live modes require HTTPS")
-        if self.mode == "sandbox" and (
-            not self.allowed_email
-            or normalized_email(self.allowed_email) != self.allowed_email
-            or not self.allowed_google_subject
-            or not self.allowed_google_subject.isascii()
-            or not 1 <= len(self.allowed_google_subject) <= 255
-            or not self.allowed_google_subject.isprintable()
-        ):
-            raise ValueError("Sandbox requires one approved email and Google subject")
+        if self.mode == "sandbox" and not self._sandbox_ok():
+            raise ValueError(
+                "Sandbox requires the approved email (email or google), Google subject "
+                "(google), and phone number (sms) of each enabled method"
+            )
         if not 0 <= self.grace_days <= MAX_GRACE_DAYS:
             raise ValueError("The deletion grace period must be 0 to 365 days")
+        if (
+            not isinstance(self.fresh_seconds, int)
+            or not MIN_FRESH_SECONDS <= self.fresh_seconds <= MAX_FRESH_SECONDS
+        ):
+            raise ValueError("The owner proof window must be 1 to 60 minutes")
         if not re.fullmatch(r"/[A-Za-z0-9_-][A-Za-z0-9/_-]*", self.account_path):
             raise ValueError("Account path must be a local app path")
         if self.success_path is not None and (
@@ -278,9 +331,10 @@ class CustomerRuntime:
 
     @classmethod
     def from_config(
-        cls, *, sender: CodeSender, on_registered=None, success_path="/",
+        cls, *, sender: CodeSender | None = None, on_registered=None, success_path="/",
         account_path="/account", on_delete=(), keep_profile=False,
     ):
+        """Build the runtime from `[customer_auth]`. `sender` is required only with email on."""
         # Imported here: the method modules import this module.
         from app.customer_methods.apple import AppleProvider
         from app.customer_methods.google import GoogleExternal
@@ -307,6 +361,7 @@ class CustomerRuntime:
             sms=SmsProvider.from_config(config) if "sms" in methods else None,
             methods=methods,
             grace_days=config.deletion_grace_days,
+            fresh_seconds=config.owner_proof_minutes * 60,
             account_path=account_path,
             on_delete=tuple(on_delete),
             keep_profile=keep_profile,
@@ -329,6 +384,33 @@ class CustomerRuntime:
         if method != "apple":
             return True
         return bool(self.apple.bundle_id if phone_app else self.apple.services_id)
+
+    def _sandbox_ok(self) -> bool:
+        """Whether each enabled method has its approved principal.
+
+        A Google sign-in in sandbox mode must match the approved email too, so Google needs
+        both. A method that is off needs nothing. Apple needs nothing: without an approved
+        Apple subject, sandbox mode refuses every Apple sign-in.
+        """
+        if {"email", "google"} & self.methods and (
+            not self.allowed_email or normalized_email(self.allowed_email) != self.allowed_email
+        ):
+            return False
+        subject = self.allowed_google_subject
+        if "google" in self.methods and (
+            not subject
+            or not subject.isascii()
+            or not 1 <= len(subject) <= 255
+            or not subject.isprintable()
+        ):
+            return False
+        if "sms" in self.methods:
+            number = self.allowed_phone_number
+            try:
+                return bool(number) and self.sms.normalize(number) == number
+            except ValueError:
+                return False
+        return True
 
     def permits_email(self, email):
         return self.mode != "sandbox" or email == self.allowed_email
@@ -485,6 +567,54 @@ async def resolve_identity(db, issuer, subject, contact, *, purpose, target):
     return account
 
 
+async def lock_account(db, account_id) -> PersonalAccount | None:
+    """Lock the account row for the rest of the transaction, and read it again.
+
+    On Postgres this is `FOR NO KEY UPDATE`. Two links, or a link and a deletion
+    request, still wait for each other. A write that refers to the account, such as
+    a new session of a sign-in in another tab, takes only a shared key lock on the
+    account row. That lock does not wait for this one, so the two cannot wait on
+    each other. The lock query does not flush pending writes first. A deletion
+    request also locks the account row before it ends the sessions, so the two take
+    these locks in the same order.
+    """
+    with db.no_autoflush:
+        return await db.scalar(
+            select(PersonalAccount)
+            .where(PersonalAccount.id == account_id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+
+
+async def revoke_live_session(db, account_id: str, token: str):
+    """End a session of the account that is not ended yet.
+
+    Return its (sign-in time, method, expiry time), or None. One UPDATE checks and
+    ends the session. If a sign-in in another tab or a logout ended it first, this
+    returns None after that transaction commits. The UPDATE can wait, so the caller
+    reads the clock after it and checks the expiry time.
+    """
+    row = (
+        await db.execute(
+            update(CustomerSession)
+            .where(
+                CustomerSession.token_hash == digest(token),
+                CustomerSession.account_id == account_id,
+                CustomerSession.revoked.is_(False),
+                CustomerSession.purpose == "session",
+            )
+            .values(revoked=True)
+            .returning(
+                CustomerSession.authenticated_at,
+                CustomerSession.method,
+                CustomerSession.expires_at,
+            )
+        )
+    ).first()
+    return None if row is None else (row.authenticated_at, row.method, row.expires_at)
+
+
 async def _resolve(db, issuer, subject, contact, *, purpose, target, private_relay=False):
     """Return (account or None, whether this call created the account).
 
@@ -492,8 +622,23 @@ async def _resolve(db, issuer, subject, contact, *, purpose, target, private_rel
     offers a restore, never a session.
 
     Raise AccountUpgradeRequired before any write when the account is from
-    before 0.6.0-pilot.
+    before 0.6.0-pilot. Raise MethodAlreadyLinked for a link of a kind that the
+    target account already has, also the same identity again. The link start
+    checks this too. This check catches a link that another link of its kind
+    finished first.
+
+    A link locks the account row first (`lock_account`). Two links of one kind on
+    two intents then finish one after the other, and the second one sees the first
+    one's identity.
     """
+    if purpose == "link":
+        locked = await lock_account(db, target)
+        # The wait can be long: a deletion request can stop the account in that time.
+        if locked is None or locked.status != ACTIVE:
+            return None, False
+        _customer_owned(locked)
+        if await has_method(db, target, METHOD_BY_ISSUER[issuer]):
+            raise MethodAlreadyLinked("the account already has a method of this kind")
     identity = await db.get(CustomerIdentity, (issuer, subject))
     if identity:
         if target and identity.account_id != target:
@@ -532,6 +677,11 @@ async def complete_identity(
     A host Google user who signs in as a customer for the first time gets a new
     customer account, so that counts. An account that a host session created
     earlier for linking does not.
+
+    A text-code sign-up has no email address. Its receipt stores an empty
+    `recipient_email`, so the schema needs no change. The first link of a method with
+    a verified address (email code, Google, or Apple) fills it in. Each receipt write
+    skips an address that `receipt_address` refuses.
     """
     account, created = await _resolve(
         db, issuer, subject, contact, purpose=purpose, target=target, private_relay=private_relay
@@ -544,6 +694,7 @@ async def complete_identity(
             owner_id=account.owner_id,
             verified_at=config.now(),
             recipient_ref=str(uuid.uuid4()),
+            method=METHOD_BY_ISSUER[issuer],
         )
         db.add(
             CustomerRegistration(
@@ -551,15 +702,72 @@ async def complete_identity(
                 account_id=event.account_id,
                 verified_at=event.verified_at,
                 recipient_ref=event.recipient_ref,
-                recipient_email=contact,
+                # An address that the lifecycle-email recipe refuses would stop its feed, so
+                # the receipt stays empty. Sign-in accepts the address, as before.
+                recipient_email=contact if receipt_address(contact) else "",
             )
         )
         await db.flush()
+    elif account and purpose == "link" and receipt_address(contact):
+        # A phone-only account's receipt has no address. The first link that brings a
+        # usable verified address fills it, with the link time as its signup time. Its IDs
+        # stay, and no new event fires. A later link never changes an address. The link
+        # holds the account lock, and the receipt row comes after it, as in the purge.
+        await db.execute(
+            update(CustomerRegistration)
+            .where(
+                CustomerRegistration.account_id == account.id,
+                CustomerRegistration.recipient_email == "",
+            )
+            .values(recipient_email=contact, verified_at=config.now())
+        )
     return account, event
 
 
+def receipt_address(address) -> bool:
+    """Whether the lifecycle-email recipe accepts the address (its `VerifiedSignup` rules).
+
+    Migration `recipe_customer_v4` has a copy of this rule, because a migration imports no
+    app code.
+    """
+    return (
+        isinstance(address, str)
+        and 3 <= len(address) <= 320
+        and address.count("@") == 1
+        and not any(char.isspace() or not char.isprintable() for char in address)
+    )
+
+
+async def fill_empty_receipt(db, config, account_id) -> None:
+    """Give an empty receipt the account's first usable address, as `recipe_customer_v4` does.
+
+    Call it while the transaction holds the account lock. The address comes from the email
+    code, Google, and Apple identities, in issuer and subject order.
+    """
+    addresses = await db.scalars(
+        select(CustomerIdentity.contact_email)
+        .where(
+            CustomerIdentity.account_id == account_id,
+            CustomerIdentity.issuer.in_((EMAIL_ISSUER, GOOGLE_ISSUER, APPLE_ISSUER)),
+            CustomerIdentity.contact_email.is_not(None),
+        )
+        .order_by(CustomerIdentity.issuer, CustomerIdentity.subject)
+    )
+    address = next((value for value in addresses if receipt_address(value)), None)
+    if address is not None:
+        await db.execute(
+            update(CustomerRegistration)
+            .where(
+                CustomerRegistration.account_id == account_id,
+                CustomerRegistration.recipient_email == "",
+            )
+            .values(recipient_email=address, verified_at=config.now())
+        )
+
+
 async def verified_contact(db, account_id, *, app_verified=False):
-    # Provider contacts remain useful for admission, never public account step-up.
+    # Provider contacts remain useful for admission. A deletion code from the phone app goes
+    # only to an app-verified contact (app_verified=True).
     return await db.scalar(
         select(CustomerIdentity.contact_email)
         .where(
@@ -572,16 +780,37 @@ async def verified_contact(db, account_id, *, app_verified=False):
     )
 
 
+async def account_phone(db, account_id) -> str | None:
+    """The account's phone number in E.164 form, or None. An account has at most one."""
+    return await db.scalar(
+        select(CustomerIdentity.subject).where(
+            CustomerIdentity.account_id == account_id, CustomerIdentity.issuer == PHONE_ISSUER
+        )
+    )
+
+
 def masked_email(contact: str | None) -> str:
     """Enough of an address for its owner to know it, and not enough for another person."""
     name, _, domain = (contact or "").partition("@")
     return f"{name[:1]}…@{domain}" if domain else ""
 
 
+def masked_phone(number: str) -> str:
+    """The last two digits only. A phone company can give the number to a new person."""
+    return f"the phone number ending in {number[-2:]}"
+
+
 async def account_admitted(db, config, account_id) -> bool:
-    """Whether the mode admits this account. An account with no usable method is refused."""
+    """Whether the mode admits this account. An account with no usable method is refused.
+
+    A text-code sign-up makes an account with a phone number and no email address. The
+    mode admits it by its number: every number in public mode, the approved one in sandbox.
+    """
     contact = await verified_contact(db, account_id)
     if contact and config.permits_email(contact):
+        return True
+    phone = await account_phone(db, account_id)
+    if phone and config.permits_phone(phone):
         return True
     if config.mode != "sandbox" or not config.allowed_apple_subject:
         return False
@@ -601,19 +830,17 @@ async def linked_identities(db, account_id) -> list[CustomerIdentity]:
 
 
 async def proof_methods(db, account_id) -> set[str]:
-    """The methods whose fresh sign-in proves the owner.
-
-    A text code does not count while the account has another method, because a
-    phone company can give the number to another person.
-    """
-    linked = {METHOD_BY_ISSUER[i.issuer] for i in await linked_identities(db, account_id)}
-    return (linked - {"sms"}) or linked
+    """The methods whose fresh sign-in proves the owner: every method linked to the account."""
+    return {METHOD_BY_ISSUER[i.issuer] for i in await linked_identities(db, account_id)}
 
 
 async def has_owner_proof(db, config, session: CustomerSession) -> bool:
-    """True when this browser session is a fresh sign-in with an enabled method that counts."""
+    """True when this browser session is a fresh sign-in with a linked method that is on.
+
+    Every linked method counts, a text code too. The window is `config.fresh_seconds`.
+    """
     return (
-        0 <= config.now() - session.authenticated_at <= FRESH_SECONDS
+        0 <= config.now() - session.authenticated_at <= config.fresh_seconds
         and config.offers(session.method)
         and session.method in await proof_methods(db, session.account_id)
     )

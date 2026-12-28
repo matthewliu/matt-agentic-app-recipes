@@ -3,8 +3,9 @@
  *
  * App stores require that a person can delete the account inside the app. The phone session
  * does not say when the person signed in, so deletion asks for a code from the account's
- * email, or for the Apple button. An account that has only Google opens the website, because
- * Google sign-in works only in a browser. A new method is also added on the website.
+ * email, for the Apple button, or for a code by text to the account's phone number. An account
+ * that has only Google opens the website, because Google sign-in works only in a browser. A
+ * new method is also added on the website.
  */
 
 import * as WebBrowser from "expo-web-browser";
@@ -23,14 +24,14 @@ import {
   METHOD_NAMES,
   type CustomerAccount,
 } from "./api";
-import { APPLE_ON_IOS, APPLE_ON_WEB } from "./config";
+import { APPLE_ON_IOS, APPLE_ON_WEB, METHODS } from "./config";
 import { CustomerAuth } from "./CustomerAuth";
 import { appleResult, websiteUrl } from "./native-apple";
 
 const CARD = "w-full gap-md rounded-lg border border-border bg-surface p-lg";
 type Step =
   | { name: "idle" | "confirm" }
-  | { name: "code"; intentId: string }
+  | { name: "code"; intentId: string; sms: boolean }
   | { name: "done"; date: string | null; deleted: boolean };
 
 export function AccountSettings() {
@@ -44,8 +45,11 @@ export function AccountSettings() {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // The session's functions can change on each render. The load must not run again for that.
   const fetcher = useRef(apiFetch);
-  fetcher.current = apiFetch;
+  useEffect(() => {
+    fetcher.current = apiFetch;
+  }, [apiFetch]);
 
   const load = useCallback(async () => {
     try {
@@ -83,11 +87,14 @@ export function AccountSettings() {
   const proofs = (account?.proof_methods ?? []).filter(
     (item) => item !== "apple" || appleHere || APPLE_ON_WEB,
   );
+  // A text costs the app money, so email and Apple come first.
   const method = proofs.includes("email")
     ? "email"
     : proofs.includes("apple") && appleHere
       ? "apple"
-      : "website";
+      : proofs.includes("sms")
+        ? "sms"
+        : "website";
 
   async function openWebsite() {
     const url = websiteUrl("/account");
@@ -114,9 +121,9 @@ export function AccountSettings() {
         "/api/customer/deletion/start",
         { method: "POST", body: { method } },
       );
-      if (method === "email") {
+      if (method === "email" || method === "sms") {
         setCode("");
-        setStep({ name: "code", intentId: started.intent_id });
+        setStep({ name: "code", intentId: started.intent_id, sms: method === "sms" });
         return;
       }
       const result = await appleResult(started.nonce ?? "");
@@ -160,6 +167,9 @@ export function AccountSettings() {
   }
 
   const linked = account?.methods ?? [];
+  const addable = METHODS.filter(
+    (kind) => (kind !== "apple" || APPLE_ON_WEB) && !linked.some((item) => item.kind === kind),
+  );
   const days = account?.deletion_grace_days ?? 0;
   return (
     <View className="gap-lg">
@@ -180,10 +190,15 @@ export function AccountSettings() {
               <Text variant="muted">{item.label}</Text>
             </View>
           ))}
-          <CustomerAuth mode="link" onAuthenticated={refresh} />
-          <Button variant="secondary" onPress={() => void run(openWebsite)} disabled={busy}>
-            <Text>Open the website</Text>
-          </Button>
+          {/* The website never offers a kind that the account has. */}
+          {addable.length > 0 ? (
+            <>
+              <CustomerAuth mode="link" onAuthenticated={refresh} />
+              <Button variant="secondary" onPress={() => void run(openWebsite)} disabled={busy}>
+                <Text>Open the website</Text>
+              </Button>
+            </>
+          ) : null}
         </View>
       ) : null}
       {linked.length > 0 ? (
@@ -209,13 +224,13 @@ export function AccountSettings() {
               {step.name === "code" ? (
                 <>
                   <Text nativeID="delete-code" className="font-medium">
-                    Code from your email
+                    {step.sms ? "Code from your text message" : "Code from your email"}
                   </Text>
                   <TextInput
-                    accessibilityLabel="Code from your email"
+                    accessibilityLabel={step.sms ? "Code from your text message" : "Code from your email"}
                     accessibilityLabelledBy="delete-code"
                     value={code}
-                    onChangeText={(value) => setCode(value.replace(/[^0-9]/g, "").slice(0, 8))}
+                    onChangeText={(value) => setCode(value.replace(/[^0-9]/g, "").slice(0, step.sms ? 10 : 8))}
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     textContentType="oneTimeCode"
@@ -225,14 +240,14 @@ export function AccountSettings() {
                   />
                   <Button
                     onPress={() => void run(() => confirm({ intent_id: step.intentId, code }))}
-                    disabled={busy || !isCode(code)}
+                    disabled={busy || !isCode(code, step.sms)}
                     aria-busy={busy}
                   >
                     <Text>Yes, delete my account</Text>
                   </Button>
                 </>
               ) : proofs.length === 0 ? (
-                <Text>{MESSAGES.noProofMethod}</Text>
+                <Text>{addable.length > 0 ? MESSAGES.noProofMethod : MESSAGES.noProofMethodToDelete}</Text>
               ) : (
                 <Button onPress={startDeletion} disabled={busy} aria-busy={busy}>
                   <Text>
@@ -240,7 +255,9 @@ export function AccountSettings() {
                       ? "Email me a code to confirm"
                       : method === "apple"
                         ? "Confirm with Apple and delete"
-                        : "Continue on the website"}
+                        : method === "sms"
+                          ? "Text me a code to confirm"
+                          : "Continue on the website"}
                   </Text>
                 </Button>
               )}

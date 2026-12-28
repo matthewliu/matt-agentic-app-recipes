@@ -25,22 +25,24 @@ export type CustomerAuthProps = {
   next?: string;
   /** The methods to show. Default: `METHODS` in `config.ts`. */
   methods?: readonly CustomerMethod[];
-  /**
-   * The server asked for a fresh sign-in, because the last one is too old. With `google`, only
-   * a Google sign-in counts, also when the last sign-in with another method is fresh.
-   */
-  onProofNeeded?: (method?: "google") => void;
-  /** Link mode: false when the account has no email that can get an owner code. */
-  ownerCode?: boolean;
+  /** The server asked for a fresh sign-in, because the last one is too old. */
+  onProofNeeded?: () => void;
 };
 
 /** `GET /api/customer/account`. Labels are masked. */
 export type CustomerAccount = {
   methods: { kind: CustomerMethod; label: string }[];
-  /** Methods whose fresh sign-in confirms the owner. */
+  /** The linked methods. A fresh sign-in with any of them confirms the owner. */
   proof_methods: CustomerMethod[];
   /** True while the last sign-in is fresh enough to add a method or delete the account. */
   owner_proof: boolean;
+  /** Server time in seconds when `owner_proof` ends. Null when there is no owner proof. */
+  owner_proof_expires_at?: number | null;
+  /**
+   * Seconds until `owner_proof` ends, from the server's clock. Schedule from this value, not
+   * from `owner_proof_expires_at` and the device clock. Null when there is no owner proof.
+   */
+  owner_proof_seconds_left?: number | null;
   deletion_grace_days: number;
 };
 
@@ -53,6 +55,8 @@ export function isCustomerAccount(value: unknown): value is CustomerAccount {
     Array.isArray(account.methods) &&
     Array.isArray(account.proof_methods) &&
     typeof account.owner_proof === "boolean" &&
+    (account.owner_proof_expires_at == null || typeof account.owner_proof_expires_at === "number") &&
+    (account.owner_proof_seconds_left == null || typeof account.owner_proof_seconds_left === "number") &&
     typeof account.deletion_grace_days === "number"
   );
 }
@@ -72,12 +76,10 @@ export function dateOf(seconds: unknown): string | null {
     : null;
 }
 
-/** A started proof. `ownerVerified` is false until the current account is confirmed (link mode). */
+/** A started proof. */
 export type Pending = {
   intent_id: string;
   method: CustomerMethod;
-  authorization_url?: string;
-  ownerVerified: boolean;
 };
 
 export const GOOGLE_ORIGIN = "https://accounts.google.com";
@@ -91,11 +93,15 @@ export const MESSAGES = {
   invalidPhone: "Enter a valid mobile number. Start with + and the country code if it is not a local number.",
   country: "This app cannot send texts to that country.",
   confirmOwner: "Confirm that it is you first, then try again.",
-  confirmGoogle: "Confirm that it is you with Google first, then add the email again.",
+  signinFailed: "Sign-in did not finish. Try again.",
   noProofMethod:
     "You cannot confirm that it is you here now, because no sign-in method that can do it is available. Contact support to add a sign-in method or to delete your account.",
+  // The same, for an account that has every kind of method that the app offers.
+  noProofMethodToDelete:
+    "You cannot confirm that it is you here now, because no sign-in method that can do it is available. Contact support to delete your account.",
   phoneInUse: "Another account uses this number. Sign in to that account with the number instead.",
   phoneLinked: "This account already has a phone number.",
+  methodLinked: "This account already has a sign-in method of this kind.",
   restoreFailed: "The account was not restored. Sign in again to get a new restore option.",
   later: "Too many attempts. Wait a few minutes, then try again.",
   retry: "Please try again.",
@@ -106,9 +112,9 @@ const DETAILS: Record<string, string> = {
   invalid_phone_number: MESSAGES.invalidPhone,
   country_not_supported: MESSAGES.country,
   owner_proof_required: MESSAGES.confirmOwner,
-  google_proof_required: MESSAGES.confirmGoogle,
   phone_in_use: MESSAGES.phoneInUse,
   phone_already_linked: MESSAGES.phoneLinked,
+  method_already_linked: MESSAGES.methodLinked,
 };
 
 export class CustomerAuthError extends Error {

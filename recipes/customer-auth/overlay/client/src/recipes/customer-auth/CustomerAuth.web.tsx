@@ -9,7 +9,15 @@
  * outside React state.
  */
 
-import { type ComponentRef, useEffect, useId, useRef, useState } from "react";
+import {
+  type ComponentRef,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Image, TextInput, View } from "react-native";
 
 import { Button } from "@/components/button";
@@ -28,14 +36,13 @@ import {
   type Pending,
 } from "./api";
 import { AppleMark } from "./AppleMark";
-import { APPLE_ON_WEB, METHODS } from "./config";
+import { APPLE_ON_WEB, METHODS, SMS_SIGNUP } from "./config";
+import { isRedirectLocked, LEAVE_TIMEOUT_MS, takeRedirectLock, useRedirectLocked } from "./redirect-lock";
 
 const FIELD =
   "min-h-11 w-full min-w-0 rounded-md border border-muted bg-surface px-md font-body text-base text-ink focus:border-focus";
 // Each field names itself with `aria-labelledby` and this text's `nativeID`.
 const LABEL = "font-body text-sm font-medium text-ink";
-// A provider redirect that has not replaced the page by then was stopped.
-const LEAVE_TIMEOUT_MS = 10_000;
 
 type Focus = "email" | "phone" | "code" | "done" | "restore";
 type Method = (typeof METHODS)[number];
@@ -46,69 +53,106 @@ const TITLES = {
   reauth: "Confirm that it is you",
 } as const;
 
+// The page address does not change while the form is open. The exported page has none.
+const noSubscription = () => () => undefined;
+const pageSearch = () => window.location.search;
+const noSearch = () => "";
+
 export function CustomerAuth({
   mode = "signin",
   onAuthenticated,
   next,
   methods = METHODS,
   onProofNeeded,
-  ownerCode = true,
 }: CustomerAuthProps) {
   const id = useId().replace(/:/g, "");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
   const [code, setCode] = useState("");
   // Set when a sign-in finds an account that waits for deletion: the deletion date.
-  const [restore, setRestore] = useState<string | null>(null);
+  // Undefined: use the date that a Google or Apple sign-in put in the page address.
+  const [restore, setRestore] = useState<string | null | undefined>(undefined);
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState(false);
-  // Where keyboard focus goes after the next render, when the focused control disappears.
-  const [focusTarget, setFocusTarget] = useState<Focus | null>(null);
+  // Changes when keyboard focus must move after the next render.
+  const [focusRequest, setFocusRequest] = useState(0);
+  // A mode change starts over. The form compares the mode during render, not in an effect.
+  const [shownMode, setShownMode] = useState(mode);
+  if (shownMode !== mode) {
+    setShownMode(mode);
+    setPending(null);
+    setCode("");
+    setError("");
+    setDone(false);
+    setBusy(false);
+    setRestore(undefined);
+  }
+  // One redirect at a time on the page (`redirect-lock.ts`). The account screen can show two
+  // forms, and the login screen has the owner's link.
+  const anyRedirect = useRedirectLocked();
+  const search = useSyncExternalStore(noSubscription, pageSearch, noSearch);
   const controller = useRef(new AbortController());
   // State updates wait for a render, so two quick presses could both pass a `busy` check.
   const inFlight = useRef(false);
   // Set while the browser leaves for Google or Apple: the timer that enables the form again.
   const leaving = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Set while this form holds the page's one redirect: the function that gives it back.
+  const ownsRedirect = useRef<(() => void) | null>(null);
+  // Where keyboard focus goes after the next render, when the focused control disappears.
+  const focusTarget = useRef<Focus | null>(null);
   const emailField = useRef<ComponentRef<typeof TextInput>>(null);
   const phoneField = useRef<ComponentRef<typeof TextInput>>(null);
   const restoreStatus = useRef<ComponentRef<typeof View>>(null);
   const codeField = useRef<ComponentRef<typeof TextInput>>(null);
   const doneStatus = useRef<ComponentRef<typeof View>>(null);
 
-  // A mode change starts over. Unmount aborts open requests.
+  function moveFocus(target: Focus) {
+    focusTarget.current = target;
+    setFocusRequest((value) => value + 1);
+  }
+
+  // The first field of the form. "Text code only" has no email field.
+  function firstField(): Focus {
+    return methods.includes("email") ? "email" : "phone";
+  }
+
+  function releaseRedirect() {
+    const release = ownsRedirect.current;
+    ownsRedirect.current = null;
+    release?.();
+  }
+
+  // A mode change or unmount aborts open requests and gives back the page's redirect.
   useEffect(() => {
     const current = new AbortController();
     controller.current = current;
     // A request from the old mode can no longer hold or release the lock.
     inFlight.current = false;
-    if (leaving.current !== null) clearTimeout(leaving.current);
-    leaving.current = null;
-    setFocusTarget(null);
-    setPending(null);
-    setCode("");
-    setError("");
-    setDone(false);
-    setBusy(false);
-    // A Google or Apple sign-in to an account that waits for deletion returns here. Read the
-    // address after the first render, because the exported page has none.
-    setRestore(mode === "signin" ? dateOf(new URLSearchParams(window.location.search).get("restore")) : null);
-    return () => current.abort();
+    focusTarget.current = null;
+    return () => {
+      current.abort();
+      if (leaving.current !== null) clearTimeout(leaving.current);
+      leaving.current = null;
+      const release = ownsRedirect.current;
+      ownsRedirect.current = null;
+      release?.();
+    };
   }, [mode]);
 
   useEffect(() => {
-    if (focusTarget === null) return;
-    const target = {
+    const target = focusTarget.current;
+    if (target === null) return;
+    focusTarget.current = null;
+    ({
       email: emailField,
       phone: phoneField,
       code: codeField,
       done: doneStatus,
       restore: restoreStatus,
-    }[focusTarget].current;
-    target?.focus();
-    setFocusTarget(null);
-  }, [focusTarget]);
+    })[target].current?.focus();
+  }, [focusRequest]);
 
   // After the form starts a redirect, the page can come back: from the
   // browser's back cache, or because the person stopped the navigation. Any
@@ -118,23 +162,25 @@ export function CustomerAuth({
     clearTimeout(leaving.current);
     leaving.current = null;
     inFlight.current = false;
+    releaseRedirect();
     setBusy(false);
     setPending(null);
     setCode("");
     // The step that held focus may be gone.
-    setFocusTarget("email");
+    moveFocus(firstField());
   }
 
+  // Registered once. The event function always sees the current `resume`.
+  const restored = useEffectEvent((event: PageTransitionEvent) => {
+    if (event.persisted) resume();
+  });
   useEffect(() => {
-    function restored(event: PageTransitionEvent) {
-      if (event.persisted) resume();
-    }
-    window.addEventListener("pageshow", restored);
+    const listener = (event: PageTransitionEvent) => restored(event);
+    window.addEventListener("pageshow", listener);
     return () => {
-      window.removeEventListener("pageshow", restored);
+      window.removeEventListener("pageshow", listener);
       if (leaving.current !== null) clearTimeout(leaving.current);
     };
-    // Registered once: `resume` uses only refs and state setters, which stay the same.
   }, []);
 
   /** `action` returns `"leaving"` after it starts navigation away from the app. */
@@ -142,7 +188,8 @@ export function CustomerAuth({
     action: (signal: AbortSignal) => Promise<"leaving" | void>,
     refocus: Focus,
   ) {
-    if (inFlight.current) return;
+    // Another press holds the page's redirect: in another form, or the owner's link.
+    if (inFlight.current || (isRedirectLocked() && !ownsRedirect.current)) return;
     inFlight.current = true;
     const signal = controller.current.signal;
     let left = false;
@@ -153,10 +200,10 @@ export function CustomerAuth({
     } catch (failure) {
       if (!signal.aborted) {
         setError(failure instanceof CustomerAuthError ? failure.message : MESSAGES.retry);
-        setFocusTarget(refocus);
-        const message = failure instanceof CustomerAuthError ? failure.message : null;
-        if (message === MESSAGES.confirmOwner) onProofNeeded?.();
-        if (message === MESSAGES.confirmGoogle) onProofNeeded?.("google");
+        moveFocus(refocus);
+        if (failure instanceof CustomerAuthError && failure.message === MESSAGES.confirmOwner) {
+          onProofNeeded?.();
+        }
       }
     } finally {
       // Only the request of the current mode owns the lock and the busy state.
@@ -166,6 +213,7 @@ export function CustomerAuth({
           leaving.current = setTimeout(resume, LEAVE_TIMEOUT_MS);
         } else {
           inFlight.current = false;
+          releaseRedirect();
           setBusy(false);
         }
       }
@@ -175,13 +223,20 @@ export function CustomerAuth({
   function start(method: Method) {
     const address = email.trim();
     const number = phone.trim();
-    if (busy || (method === "email" && !address) || (method === "sms" && !number)) return;
+    if (disabled || (method === "email" && !address) || (method === "sms" && !number)) return;
     if (method === "email" && !isEmail(address)) {
       setError(MESSAGES.invalidEmail);
-      setFocusTarget("email");
+      moveFocus("email");
       return;
     }
     const redirects = method === "google" || method === "apple";
+    if (redirects && !inFlight.current && !ownsRedirect.current) {
+      // Take the page's one redirect at the press, before the start request. Null when
+      // another press holds it: then `run` sends nothing.
+      ownsRedirect.current = takeRedirectLock();
+    }
+    // A new start replaces the message of a finished link.
+    setDone(false);
     void run(async (signal) => {
       const result = await postCustomer(
         `${method}/start`,
@@ -193,49 +248,35 @@ export function CustomerAuth({
           ...(redirects && mode === "signin" && next ? { next } : {}),
         },
         signal,
-        // A link start fails when this account has no verified email to confirm it with.
+        // A link start fails, for example, for a Google account that another customer uses.
         mode === "link" ? MESSAGES.cannotLink : MESSAGES.unavailable,
       );
       if (signal.aborted) return;
       if (typeof result.intent_id !== "string") throw new CustomerAuthError(MESSAGES.unavailable);
       setCode("");
-      // Email and Google linking first ask for a code from the account's own email. Apple and
-      // phone linking need a fresh sign-in instead, which the server has checked by now.
-      // For an account with no email, a fresh Google sign-in also replaces that code.
-      const ownerVerified =
-        mode !== "link" || method === "apple" || method === "sms" || result.owner_verified === true;
-      const destination = redirects ? providerDestination(result.authorization_url, method) : undefined;
-      if (destination && ownerVerified) {
-        goTo(destination);
+      // The server checked the owner proof of a link before it answered.
+      if (redirects) {
+        goTo(providerDestination(result.authorization_url, method));
         return "leaving";
       }
-      setPending({ intent_id: result.intent_id, method, authorization_url: destination, ownerVerified });
+      setPending({ intent_id: result.intent_id, method });
     }, method === "sms" ? "phone" : "email");
   }
 
   function verify() {
-    if (!pending || busy || !isCode(code, sms)) return;
+    if (!pending || disabled || !isCode(code, sms)) return;
     void run(async (signal) => {
-      const ownerStep = !pending.ownerVerified;
       const result = await postCustomer(
-        ownerStep ? "link/verify" : `${pending.method}/verify`,
+        `${pending.method}/verify`,
         { intent_id: pending.intent_id, code },
         signal,
       );
       if (signal.aborted) return;
       setCode("");
-      if (ownerStep) {
-        if (pending.authorization_url) {
-          goTo(pending.authorization_url);
-          return "leaving";
-        }
-        setPending({ ...pending, ownerVerified: true });
-        return;
-      }
       setPending(null);
       if (result.status === "pending_deletion") {
         setRestore(dateOf(result.delete_after) ?? "");
-        setFocusTarget("restore");
+        moveFocus("restore");
         return;
       }
       await finish();
@@ -244,7 +285,10 @@ export function CustomerAuth({
 
   async function finish() {
     setDone(true);
-    setFocusTarget("done");
+    // A link can show the methods that are left. Their fields start empty.
+    setEmail("");
+    setPhone("");
+    moveFocus("done");
     await onAuthenticated();
   }
 
@@ -262,15 +306,26 @@ export function CustomerAuth({
     setRestore(null);
     setCode("");
     setError("");
-    setFocusTarget("email");
+    moveFocus(firstField());
   }
 
-  // A parent can offer no method now and still keep this form for its messages.
-  if (methods.length === 0 && !pending && !done && restore === null && !error) return null;
+  // A Google or Apple sign-in to an account that waits for deletion returns with its date.
+  const shownRestore =
+    restore !== undefined
+      ? restore
+      : mode === "signin"
+        ? dateOf(new URLSearchParams(search).get("restore"))
+        : null;
+  // Every button and field waits while a request runs or any form on the page redirects.
+  const disabled = busy || anyRedirect;
 
-  const sms = pending !== null && pending.ownerVerified && pending.method === "sms";
-  const ownerStep = pending !== null && !pending.ownerVerified;
+  // A parent can offer no method now and still keep this form for its messages.
+  if (methods.length === 0 && !pending && !done && shownRestore === null && !error) return null;
+
+  const sms = pending !== null && pending.method === "sms";
   const titleId = `${id}-title`;
+  // After a link, the message shows above the methods that the account can still add.
+  const addMore = done && mode === "link" && methods.length > 0;
 
   return (
     <View
@@ -288,7 +343,7 @@ export function CustomerAuth({
         </View>
       ) : null}
 
-      {done ? (
+      {done && !addMore ? (
         <View className="gap-md">
           <View role="status" ref={doneStatus} tabIndex={-1}>
             <Text>
@@ -307,19 +362,19 @@ export function CustomerAuth({
             </Button>
           ) : null}
         </View>
-      ) : restore !== null ? (
+      ) : shownRestore !== null ? (
         <View className="gap-md">
           <View role="status" ref={restoreStatus} tabIndex={-1}>
             <Text>
-              {restore
-                ? `This account is set to be deleted on ${restore}. Restore it to keep your data.`
+              {shownRestore
+                ? `This account is set to be deleted on ${shownRestore}. Restore it to keep your data.`
                 : "This account is set to be deleted. Restore it to keep your data."}
             </Text>
           </View>
-          <Button onPress={restoreAccount} disabled={busy} aria-busy={busy}>
+          <Button onPress={restoreAccount} disabled={disabled} aria-busy={busy}>
             <Text>{busy ? "Please wait…" : "Restore account"}</Text>
           </Button>
-          <Button variant="secondary" onPress={startAgain} disabled={busy}>
+          <Button variant="secondary" onPress={startAgain} disabled={disabled}>
             <Text>Use another account</Text>
           </Button>
         </View>
@@ -327,21 +382,18 @@ export function CustomerAuth({
         <View className="gap-md">
           <View role="status">
             <Text variant="muted">
-              {ownerStep
-                ? "Enter the account confirmation code sent to your existing verified email. Then verify the new sign-in method."
-                : sms
-                  ? mode === "signin"
-                    ? "If this number is linked to an account, a code will arrive by text."
-                    : "If this number can receive it, a code will arrive by text."
-                  : "If this request can continue, a code will arrive at the email you entered."}
+              {sms
+                ? mode === "signin" && !SMS_SIGNUP
+                  ? "If this number is linked to an account, a code will arrive by text."
+                  : "If this number can receive it, a code will arrive by text."
+                : "If this request can continue, a code will arrive at the email you entered."}
             </Text>
           </View>
           <View className="gap-sm">
             <Text nativeID={`${id}-code`} className={LABEL}>
-              {ownerStep ? "Account confirmation code" : sms ? "Text message code" : "Email sign-in code"}
+              {sms ? "Text message code" : "Email sign-in code"}
             </Text>
             <TextInput
-              key={ownerStep ? "owner-code" : "method-code"}
               ref={codeField}
               aria-labelledby={`${id}-code`}
               value={code}
@@ -349,31 +401,31 @@ export function CustomerAuth({
               onSubmitEditing={verify}
               // React Native Web blurs a field after Enter unless this is false.
               blurOnSubmit={false}
-              // Each proof step mounts a new field: move focus to it.
+              // The code step mounts a new field: move focus to it.
               autoFocus
               inputMode="numeric"
               autoComplete="one-time-code"
               textContentType="oneTimeCode"
               // Room for a pasted code with spaces or dashes; the change handler keeps the digits.
               maxLength={32}
-              editable={!busy}
+              editable={!disabled}
               returnKeyType="done"
               className={FIELD}
             />
           </View>
-          <Button onPress={verify} disabled={busy || !isCode(code, sms)} aria-busy={busy}>
-            <Text>{busy ? "Verifying…" : ownerStep ? "Confirm current account" : sms ? "Verify phone" : "Verify email"}</Text>
+          <Button onPress={verify} disabled={disabled || !isCode(code, sms)} aria-busy={busy}>
+            <Text>{busy ? "Verifying…" : sms ? "Verify phone" : "Verify email"}</Text>
           </Button>
-          <Button variant="secondary" onPress={startAgain} disabled={busy}>
+          <Button variant="secondary" onPress={startAgain} disabled={disabled}>
             <Text>Start again</Text>
           </Button>
         </View>
       ) : (
         <View className="gap-md">
-          {mode === "link" && ownerCode && (methods.includes("email") || methods.includes("google")) ? (
-            <Text variant="muted">
-              Confirm your existing account by email before adding a method.
-            </Text>
+          {addMore ? (
+            <View role="status" ref={doneStatus} tabIndex={-1}>
+              <Text>Sign-in method added.</Text>
+            </View>
           ) : null}
           {methods.includes("email") ? (
             <View className="gap-md">
@@ -393,13 +445,13 @@ export function CustomerAuth({
                   autoCapitalize="none"
                   autoCorrect={false}
                   maxLength={320}
-                  editable={!busy}
+                  editable={!disabled}
                   returnKeyType="next"
                   className={FIELD}
                 />
               </View>
-              <Button onPress={() => start("email")} disabled={busy || !email.trim()} aria-busy={busy}>
-                <Text>{busy ? "Please wait…" : "Continue with email"}</Text>
+              <Button onPress={() => start("email")} disabled={disabled || !email.trim()} aria-busy={busy}>
+                <Text>{busy ? "Please wait…" : mode === "reauth" ? "Confirm with email" : "Continue with email"}</Text>
               </Button>
             </View>
           ) : null}
@@ -407,7 +459,7 @@ export function CustomerAuth({
             <Button
               variant="secondary"
               onPress={() => start("google")}
-              disabled={busy}
+              disabled={disabled}
               aria-busy={busy}
               className="border-signin-border bg-signin-bg"
             >
@@ -420,7 +472,11 @@ export function CustomerAuth({
                 style={{ width: 20, height: 20 }}
               />
               <Text className="text-signin-ink">
-                {mode === "signin" ? "Customer sign-in with Google" : "Continue with Google"}
+                {mode === "signin"
+                  ? "Customer sign-in with Google"
+                  : mode === "reauth"
+                    ? "Confirm with Google"
+                    : "Continue with Google"}
               </Text>
             </Button>
           ) : null}
@@ -428,12 +484,14 @@ export function CustomerAuth({
             <Button
               variant="secondary"
               onPress={() => start("apple")}
-              disabled={busy}
+              disabled={disabled}
               aria-busy={busy}
               className="border-signin-border bg-signin-bg"
             >
               <AppleMark />
-              <Text className="text-signin-ink">Continue with Apple</Text>
+              <Text className="text-signin-ink">
+                {mode === "reauth" ? "Confirm with Apple" : "Continue with Apple"}
+              </Text>
             </Button>
           ) : null}
           {methods.includes("sms") ? (
@@ -454,23 +512,25 @@ export function CustomerAuth({
                   autoComplete="tel"
                   autoCorrect={false}
                   maxLength={40}
-                  editable={!busy}
+                  editable={!disabled}
                   returnKeyType="next"
                   className={FIELD}
                 />
                 <Text variant="small" nativeID={`${id}-phone-note`}>
-                  {mode === "signin"
-                    ? "This works for a number that you added on the Account screen. We text you a code. Message and data rates may apply."
-                    : "We text you a code to sign in. Message and data rates may apply."}
+                  {mode !== "signin"
+                    ? "We text you a code to sign in. Message and data rates may apply."
+                    : SMS_SIGNUP
+                      ? "Sign in or create an account with your mobile number. We text you a code. Message and data rates may apply."
+                      : "This works for a number that you added on the Account screen. We text you a code. Message and data rates may apply."}
                 </Text>
               </View>
               <Button
                 variant="secondary"
                 onPress={() => start("sms")}
-                disabled={busy || !phone.trim()}
+                disabled={disabled || !phone.trim()}
                 aria-busy={busy}
               >
-                <Text>Text me a code</Text>
+                <Text>{mode === "reauth" ? "Confirm with a text code" : "Text me a code"}</Text>
               </Button>
             </View>
           ) : null}

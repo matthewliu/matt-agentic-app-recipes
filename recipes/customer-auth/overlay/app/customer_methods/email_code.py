@@ -20,6 +20,7 @@ from app.services.customer_identity import (
     CODE_TTL,
     EMAIL_ISSUER,
     AccountUpgradeRequired,
+    MethodAlreadyLinked,
     allow_attempt,
     claim_intent,
     digest,
@@ -54,12 +55,10 @@ async def email_start(
             if data.purpose != "signin":
                 # Authenticate first, so the reply never depends on the address.
                 await customer.authenticate(request, db, config)
-            session_proof = data.purpose == "link" and await flow.google_proves_owner(
-                request, db, config
-            )
-            if session_proof:
-                # The form then asks for no owner code. This does not depend on the address.
-                reply["owner_verified"] = True
+            if data.purpose == "link":
+                # These checks do not read the address, so the reply does not depend on it.
+                await flow.require_owner_proof(request, db, config)
+                await flow.require_new_kind(request, db, config, KIND)
             # One clock reading for every rate check in this request.
             now = config.now()
             allowed = await allow_attempt(db, config, client_ip(request), email, now=now)
@@ -77,14 +76,9 @@ async def email_start(
                     account_id=target,
                     expires_at=config.now() + CODE_TTL,
                 )
-                owner_message = await flow.prepare_step_up(
-                    request, db, config, intent, now=now, session_proof=session_proof
-                )
+                flow.record_owner_proof(config, intent)
                 db.add(intent)
-                messages = [
-                    owner_message,
-                    {"recipient": email, "code": code, "intent_id": intent_id},
-                ]
+                messages = [{"recipient": email, "code": code, "intent_id": intent_id}]
     except IntegrityError:
         messages = []
     if messages:
@@ -125,6 +119,13 @@ async def email_verify(
     except AccountUpgradeRequired:
         # The transaction rolled back: no session, cookie, or identity change.
         customer.upgrade_required()
+    except MethodAlreadyLinked:
+        # Another email link to this account finished first. The transaction rolled back,
+        # so use up the intent and count the attempt here. A repeat is then refused.
+        await flow.spend_intent(db, data.intent_id, attempt=True)
+        raise HTTPException(
+            409, "method_already_linked", headers={"Cache-Control": "no-store"}
+        ) from None
     if done is None:
         raise HTTPException(401, "verification_failed", headers={"Cache-Control": "no-store"})
     body = await flow.respond(request, config, done)

@@ -245,7 +245,35 @@ async def test_a_callback_does_not_use_another_intents_return_path(
     await google_start(google_client, next="/account")
     assert saved_next(google_client)["path"] == "/account"
     callback = await google_callback(google_client, google, first)
-    assert callback.status_code == 401 and "location" not in callback.headers
+    # The failed callback returns to the login screen with a message, not to the later path.
+    assert (callback.status_code, callback.headers["location"]) == (
+        303, "/login?error=signin_failed",
+    )
+    assert (await google_client.get("/auth/customer/session")).json()["account_id"] is None
+
+
+async def test_a_cancelled_google_sign_in_keeps_its_return_path(
+    customer_runtime, google, google_client, monkeypatch
+):
+    """A person who cancels at Google and tries again still returns to the phone page."""
+    monkeypatch.setattr(customer_runtime, "success_path", "/home")
+    started = await google_start(google_client, next=authorize_path())
+    cancelled = await google_client.get(
+        BASE + "/google/callback", params={"state": started["state"], "error": "access_denied"}
+    )
+    assert cancelled.status_code == 303
+    assert cancelled.headers["location"] == "/login?" + urlencode(
+        {"error": "signin_failed", "next": authorize_path()}
+    )
+    # A refused callback of another intent does not get this intent's path.
+    first = await google_start(google_client)
+    await google_start(google_client, next=authorize_path())
+    refused = await google_client.get(
+        BASE + "/google/callback", params={"state": first["state"], "error": "access_denied"}
+    )
+    assert (refused.status_code, refused.headers["location"]) == (
+        303, "/login?error=signin_failed",
+    )
 
 
 @pytest.mark.parametrize("purpose", ["link", "reauth"])

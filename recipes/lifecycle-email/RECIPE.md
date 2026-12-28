@@ -153,6 +153,7 @@ async def customer_signups(db, since: int, limit: int) -> list[VerifiedSignup]:
         select(CustomerRegistration)
         .where(
             CustomerRegistration.verified_at >= since,
+            CustomerRegistration.recipient_email != "",
             ~select(LifecycleSignup.event_id).where(LifecycleSignup.event_id == event_id).exists(),
             ~select(LifecycleSignupRejection.event_id)
             .where(LifecycleSignupRejection.event_id == event_id)
@@ -173,7 +174,11 @@ async def customer_signups(db, since: int, limit: int) -> list[VerifiedSignup]:
     ]
 ```
 
-Customer sign-in creates a registration only for a new identity. A returning sign-in or a linked method creates no signup and no enrollment.
+Customer sign-in creates a registration only for a new identity. A returning sign-in or a linked method creates no signup and no enrollment. One exception is the first linked address of a phone-only account. See the next paragraphs.
+
+Customer sign-in 0.10.0-pilot and later can create an account with only a phone number. Its registration has an empty `recipient_email`, and `VerifiedSignup` refuses an empty address. The `recipient_email != ""` filter skips these accounts until they have an address.
+
+With customer sign-in 0.11.0-pilot and later, the account's first link of an email code, Google, or Apple writes the verified address into the registration. The same link sets `verified_at` to the link time, and `event_id` and `recipient_ref` stay the same. The feed above then returns the registration, with no change to the feed. The link time becomes the signup time. The runner reads the registration on its next tick, or when the customer opts in. The enrollment waits for consent. The consent window counts from the enrollment's `signed_up_at`, which is the link time. The sequence starts at the opt-in. A later link does not change the address. With customer sign-in 0.10.0-pilot, a later linked email does not enroll the account. Customer sign-in migration `recipe_customer_v4` fills the registrations of those accounts at deploy. It skips an account that waits for deletion. If the customer restores that account, the restore fills its registration. From 0.11.0-pilot, customer sign-in writes no address that this recipe refuses into a registration: not at a sign-up, a link, a restore, or in the migration. So the feed does not return a registration with an address that 0.11.0-pilot wrote and that it cannot build. A registration that got an address before 0.11.0-pilot is not checked again. If such an address is refused, the feed can fail while that registration is in the enroll window. See the customer sign-in section "Update from 0.10.x".
 
 A Bootstrap Google app without customer sign-in has no signup table, and `UserProfile` has no email column. The verified address exists only in the Google callback. Record the signup there, in `callback` in `app/routes/auth.py`, after the allowlist check:
 

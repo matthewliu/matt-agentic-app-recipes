@@ -30,6 +30,7 @@ from app.services.customer_identity import (
     DAY,
     PENDING_DELETION,
     DeletedAccount,
+    fill_empty_receipt,
     issue_session,
     live_session,
 )
@@ -85,6 +86,17 @@ async def request_deletion(db, app, config, account_id: str) -> int | None:
     account.deletion_requested_at = now
     account.delete_after = now + config.grace_days * DAY
     await _end_sessions(db, app, account)
+    # A phone deletion that waits for its code check must not finish after this request.
+    # A restore makes the account active again, so only its spent intent shows the change.
+    await db.execute(
+        update(CustomerIntent)
+        .where(
+            CustomerIntent.account_id == account.id,
+            CustomerIntent.purpose == "delete",
+            CustomerIntent.consumed.is_(False),
+        )
+        .values(consumed=True)
+    )
     log("customer_deletion_requested", account.id)
     return account.delete_after
 
@@ -111,6 +123,9 @@ async def restore(db, app, config, token: str) -> tuple[PersonalAccount, str] | 
     account.status = ACTIVE
     account.deletion_requested_at = None
     account.delete_after = None
+    # Migration `recipe_customer_v4` skips an account that waits for deletion. Fill its
+    # empty receipt here, under the restore's account lock, so the restore does not miss it.
+    await fill_empty_receipt(db, config, account.id)
     log("customer_deletion_restored", account.id)
     return account, await issue_session(
         db, account.id, config.now(), None, method=method, authenticated_at=signed_in_at
@@ -191,6 +206,17 @@ async def _delete_account(db, app, config, account_id: str) -> bool:
 async def delete_if_due(app, config, account_id: str) -> bool:
     """Delete one account if it is due. Log a failure and leave the account for later."""
     try:
+        # A link holds its intent row and then locks the account. The deletion locks the
+        # account and then deletes the intents. So delete the intents first, in a short
+        # transaction without the account lock: it waits for such a link to end. The link
+        # then sees an account that waits for deletion and stops.
+        async with customer.database(app) as db, db.begin():
+            due = select(PersonalAccount.id).where(
+                PersonalAccount.id == account_id, *_due(config.now())
+            )
+            await db.execute(
+                delete(CustomerIntent).where(CustomerIntent.account_id.in_(due))
+            )
         async with customer.database(app) as db, db.begin():
             done = await _delete_account(db, app, config, account_id)
     except Exception as error:  # noqa: BLE001 -- one account must not stop the others

@@ -15,8 +15,11 @@ The answers follow the browser rules:
   function answers None and the active check answers False, so each phone
   session ends on its next request, as browser sessions do.
 * In sandbox mode, a customer whose email is no longer the approved email
-  gets False. So does an actor that is not `customer:<id>`, an unknown
-  account, an account that waits for deletion, or an account with no email.
+  gets False, unless the account has the approved phone number. So does an
+  actor that is not `customer:<id>`, an unknown account, an account that
+  waits for deletion, or an account with no email and no phone number.
+* An account from a text-code sign-up has no email. The confirmation page
+  then shows the last two digits of its number in place of an email.
 * A missing or invalid runtime raises. Bootstrap then answers 503
   `customer_check_unavailable` and keeps the phone session, as in an outage.
 
@@ -35,9 +38,10 @@ from app.db.models import MobileAuthCode, MobileSession
 from app.services.customer_identity import (
     ACTIVE,
     account_admitted,
+    account_phone,
     customer_settings,
     masked_email,
-    proof_methods,
+    masked_phone,
     verified_contact,
 )
 
@@ -65,10 +69,15 @@ async def browser_customer(request: Request) -> MobileSubject | None:
         account, session = value
         admitted = await account_admitted(db, config, account.id)
         email = await verified_contact(db, account.id)
-        if session.method not in {None, *await proof_methods(db, account.id)}:
-            # A text code on an account with another method. The number can belong to a new
-            # person now, so the phone app shows only a masked address.
+        if session.method == "sms":
+            # A phone company can give the number to a new person, so after a text code the
+            # phone app shows only a masked address. This changes what the page shows, not
+            # what the customer can do.
             email = masked_email(email)
+        if not email:
+            # A text-code sign-up has no email. Bootstrap shows this label in its place.
+            phone = await account_phone(db, account.id)
+            email = masked_phone(phone) if phone else ""
     if not email or not admitted:
         return None
     return MobileSubject(actor=account.owner_id, email=email)
@@ -93,7 +102,7 @@ async def end_phone_sessions(db: AsyncSession, owner_id: str) -> None:
 
 
 async def delete_phone_rows(db: AsyncSession, owner_id: str) -> None:
-    """Delete one customer's phone rows. They hold the customer's email."""
+    """Delete one customer's phone rows. They hold the customer's email or number label."""
     for table in (MobileAuthCode, MobileSession):
         await db.execute(
             delete(table).where(table.actor == owner_id, table.subject_kind == SUBJECT_CUSTOMER)
@@ -113,7 +122,7 @@ def register(app: FastAPI) -> None:
         # An account that waits for deletion has no phone access.
         if account is None or account.status != ACTIVE:
             return False
-        # An account with no email identity cannot confirm a phone sign-in either.
+        # An account with no email and no phone number cannot confirm a phone sign-in either.
         return await account_admitted(db, config, account.id)
 
     app.state.mobile_customer_session = browser_customer

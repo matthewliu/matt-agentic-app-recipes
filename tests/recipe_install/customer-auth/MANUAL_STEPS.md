@@ -15,8 +15,9 @@ The runner changes the first recipe migration's parent from `002` to the inspect
 | `app/routes/cli_login.py` | Add `customer` to the `app.auth` import. Call `customer.reject_session(claims)` first in `list_keys` and `revoke_key`. | Shared backend step 7. |
 | `config/app.toml` | Add `[customer_auth]` with blank `mode` and `origin`, and the default `methods`. | Runtime configuration. |
 | `config/render.toml` | Add the same `[customer_auth]` table. | Runtime configuration. |
+| `client/e2e/a11y.e2e.ts` | Look for the "App owner? Sign in" link on the web sign-in screen, in place of the owner's Google button. | Frontend integration. |
 | `client/package.json` | Add `expo-apple-authentication`. | Frontend integration. |
-| `client/src/app/login.tsx` | Import `CustomerAuth`, take `refresh` from `useSession()`, and render the form under the Google button unless the status is `loading` or `not_configured`. Pass `customerNext` only when the query contains a valid path. | Frontend integration. |
+| `client/src/app/login.tsx` | Import `CustomerAuth` and take `refresh` from `useSession()`. Render the form unless the status is `loading` or `not_configured`. On the web, the form then replaces the owner's Google button, and an "App owner? Sign in" link goes under the form. `start()` takes the page's redirect lock from `redirect-lock.ts`, and the link and the owner button are disabled while the lock is held. Pass `customerNext` only when the query contains a valid path. | Frontend integration. |
 | `client/src/app/(app)/home.tsx` | Add an "Account" link before the sign-out button, on every platform. | Frontend integration. |
 | `client/src/analytics/page-view.ts` | Add `"/account"` to `PageLabel`. | Frontend integration. |
 | `client/src/analytics/page-view.web.ts` | Add `"/account"` to `PageLabel`. | Frontend integration. |
