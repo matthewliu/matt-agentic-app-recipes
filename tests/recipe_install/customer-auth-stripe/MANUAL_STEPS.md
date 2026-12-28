@@ -14,10 +14,11 @@ Apply the combined `host.patch` once. Standalone patches expect the pristine hos
 | `app/main.py` | Mount both routers before the web fallback. Configure Checkout with the guide's customer-aware resolver. Leave customer enrollment off outside injected tests. Register the customer phone hooks, the account API, and the deletion worker. |
 | `app/routes/auth.py` | Expose the customer browser's session. At logout, revoke it or the restore offer. |
 | `app/routes/cli_login.py` | Refuse customer sessions on CLI key routes. |
+| `client/e2e/a11y.e2e.ts` | Look for the "App owner? Sign in" link on the web sign-in screen. |
 | `client/package.json` | Add `expo-apple-authentication`. |
 | `client/src/analytics/page-view.ts` and `client/src/analytics/page-view.web.ts` | Allow the `/account` page label. |
 | `client/src/app/(app)/home.tsx` | Keep the Account and Billing links. |
-| `client/src/app/login.tsx` | Add the customer form to the web sign-in screen. Pass `next` only when the query contains a valid path. |
+| `client/src/app/login.tsx` | Add the customer form to the sign-in screen. On the web, replace the owner's Google button with the "App owner? Sign in" link under the form. The link shares the page's redirect lock with the customer form. Pass `next` only when the query contains a valid path. |
 | `config/app.toml` and `config/render.toml` | Keep both settings tables. Customer enrollment and real provider calls stay off. |
 | `tests/integration/test_composed_checkout.py` | Check that both Checkout adapters use the combined account resolver. |
 

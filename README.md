@@ -109,7 +109,7 @@ Each section below says what the recipe adds, what it needs, what it costs, what
 Install in this order when you use more than one recipe:
 
 1. The UI kit, then one theme, then the page recipes.
-2. Transactional email before lifecycle email. A customer sign-in app on HTTPS also needs a sender for its email codes.
+2. Transactional email before lifecycle email. A customer sign-in app with email sign-in on HTTPS also needs a sender for its email codes.
 3. The AI backend before the chat page.
 
 Secrets go in the places that [Before you start](#before-you-start) describes. Sentry is the exception: its secret goes only in the host's secret settings.
@@ -210,9 +210,11 @@ Each page recipe adds one screen with demo data. A page needs the UI kit. Withou
 
 Bootstrap's own Google sign-in is owner sign-in. It admits only the emails in the app's allowlist, such as the owner, admins, or a team, and it has no public sign-up. Install this recipe when the public must create accounts.
 
+Before the install, the agent asks the person to choose one of four sign-in setups. See [Choose a sign-in setup](recipes/customer-auth/RECIPE.md#choose-a-sign-in-setup).
+
 - **Adds:** public customer accounts with email-code and Google sign-in, optional Apple and text-code sign-in, account deletion, explicit account linking, and customer sessions in the Expo phone app. Customer accounts are separate from owner accounts.
-- **Needs:** the app's Google OAuth client, the Bootstrap `/api/me` route and migration `004`, and a mail sender on HTTPS. The recipe is in a sandbox pilot.
-- **Cost:** none beyond Google and the mail sender. Text codes need Twilio, and Apple sign-in needs the Apple Developer Program. Both are off by default.
+- **Needs:** the app's Google OAuth client, the Bootstrap `/api/me` route and migration `004`, and a mail sender on HTTPS when the setup has email sign-in. A setup without email needs no mail sender. The recipe is in a sandbox pilot.
+- **Cost:** none beyond Google and the mail sender, if any. Text codes need Twilio, and Apple sign-in needs the Apple Developer Program. Both are off by default.
 - **A person:**
   1. Adds the redirect URI `<app URL>/auth/customer/google/callback` to the Google OAuth client. The client must be an External app with the approved tester added.
   2. Chooses the approved tester's inbox and Google account for the sandbox admission settings.

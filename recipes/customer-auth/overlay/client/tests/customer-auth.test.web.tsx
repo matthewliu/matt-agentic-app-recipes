@@ -2,8 +2,9 @@
  * @jest-environment jsdom
  *
  * Customer sign-in form on the web: CSRF on every write, the cookie only
- * (never an Authorization header), separate owner and new-method proofs,
- * Google HTTPS URLs only, one request per press, fixed error text, focus
+ * (never an Authorization header), one code for the new method of a link,
+ * Google HTTPS URLs only, one request per press, one redirect at a time on
+ * the page, fixed error text, focus
  * after each step, and resets on unmount and on a mode change. The account
  * screen has its own test, `customer-auth-account.test.web.tsx`.
  *
@@ -24,6 +25,14 @@ jest.mock("@rn-primitives/slot", () => ({ Pressable: () => null }));
 jest.mock("@/recipes/customer-auth/api", () => ({
   ...jest.requireActual("@/recipes/customer-auth/api"),
   goTo: jest.fn(),
+}));
+// The tests name the email and Google controls, so they fix the methods. The app's own
+// `config.ts` can list another sign-in setup.
+jest.mock("@/recipes/customer-auth/config", () => ({
+  METHODS: ["email", "google"],
+  APPLE_ON_WEB: false,
+  APPLE_ON_IOS: false,
+  DELETION_GRACE_DAYS: 30,
 }));
 // The first render in a cold jest cache compiles the shared UI.
 jest.setTimeout(30_000);
@@ -63,7 +72,6 @@ function fakeApi({ googleUrl = GOOGLE_URL, status = {}, reject = false }: Option
     if (reject) return Promise.reject(new TypeError("network"));
     const override = Object.entries(status).find(([suffix]) => path.endsWith(suffix));
     if (override) return respond(override[1], { detail: "refused" });
-    if (path.endsWith("/link/verify")) return respond(204);
     if (path.endsWith("/google/start")) return respond(200, { intent_id: "intent", authorization_url: googleUrl });
     if (path.endsWith("/start")) return respond(202, { intent_id: "intent" });
     return respond(200, { account_id: "account", owner_id: "owner" });
@@ -228,16 +236,14 @@ it("sends one request when a button is pressed twice", async () => {
   expect(calls).toEqual(["/auth/customer/session", "/auth/customer/email/start"]);
 });
 
-it("requires separate current-account and new-email proofs when linking", async () => {
+it("links an email with one code, sent to the new address", async () => {
   const writes = fakeApi();
   const authenticated = jest.fn();
   await render(<CustomerAuth mode="link" onAuthenticated={authenticated} />);
   await type("Email to add", "new@example.com");
   await press("Continue with email");
-  await type("Account confirmation code", "11111111");
-  await press("Confirm current account");
-  expect(authenticated).not.toHaveBeenCalled();
   expect(document.activeElement).toBe(field("Email sign-in code"));
+  expect(field("Account confirmation code")).toBeNull();
   await type("Email sign-in code", "22222222");
   await press("Verify email");
   expect(text("Sign-in method added.")).not.toBeNull();
@@ -246,34 +252,97 @@ it("requires separate current-account and new-email proofs when linking", async 
   expect(authenticated).toHaveBeenCalledTimes(1);
   expect(writes.map((write) => write.path)).toEqual([
     "/auth/customer/email/start",
-    "/auth/customer/link/verify",
     "/auth/customer/email/verify",
   ]);
 });
 
-it("goes to Google only after the current account is confirmed", async () => {
+it("goes straight to Google for a link, because the server checked the owner proof", async () => {
   const writes = fakeApi();
   await render(<CustomerAuth mode="link" onAuthenticated={jest.fn()} />);
   await press("Continue with Google");
-  await type("Account confirmation code", "11111111");
-  expect(navigate).not.toHaveBeenCalled();
-  await press("Confirm current account");
   expect(navigate).toHaveBeenCalledWith(GOOGLE_URL);
-  // The browser is leaving: the spent proof cannot be sent again.
-  expect(button("Verifying…").getAttribute("aria-disabled")).toBe("true");
-  expect(writes.map((write) => write.path)).toEqual(["/auth/customer/google/start", "/auth/customer/link/verify"]);
+  // The browser is leaving: the form cannot start a second flow.
+  expect(button("Continue with Google").getAttribute("aria-disabled")).toBe("true");
+  expect(writes.map((write) => write.path)).toEqual(["/auth/customer/google/start"]);
 });
 
-it("does not go to Google when current-account verification fails", async () => {
-  const writes = fakeApi({ status: { "/link/verify": 401 } });
-  await render(<CustomerAuth mode="link" onAuthenticated={jest.fn()} />);
+it("asks for a new sign-in when a link start needs owner proof", async () => {
+  globalThis.fetch = jest.fn((url: RequestInfo | URL) =>
+    String(url) === "/auth/customer/session"
+      ? respond(200, { csrf_token: "csrf" })
+      : respond(403, { detail: "owner_proof_required" }),
+  ) as typeof fetch;
+  const proofNeeded = jest.fn();
+  await render(<CustomerAuth mode="link" onAuthenticated={jest.fn()} onProofNeeded={proofNeeded} />);
   await press("Continue with Google");
-  await type("Account confirmation code", "11111111");
-  await press("Confirm current account");
-  expect(alertText()).toBe("Verification failed. Check the code or start again.");
-  expect(document.activeElement).toBe(field("Account confirmation code"));
+  expect(alertText()).toBe("Confirm that it is you first, then try again.");
+  expect(proofNeeded).toHaveBeenCalledWith();
   expect(navigate).not.toHaveBeenCalled();
-  expect(writes.map((write) => write.path)).toEqual(["/auth/customer/google/start", "/auth/customer/link/verify"]);
+});
+
+it("names each confirm button after its method", async () => {
+  fakeApi();
+  await render(<CustomerAuth mode="reauth" methods={["email", "google"]} onAuthenticated={jest.fn()} />);
+  expect(text("Confirm that it is you")).not.toBeNull();
+  expect(text("Confirm with Google")).not.toBeNull();
+  expect(text("Confirm with email")).not.toBeNull();
+  expect(text("Continue with Google")).toBeNull();
+});
+
+it("disables every redirect and code button on the page after one redirect press", async () => {
+  // The start request stays open, so the press is the only thing that has happened.
+  let answer: (response: Response) => void = () => undefined;
+  globalThis.fetch = jest.fn((url: RequestInfo | URL) =>
+    String(url) === "/auth/customer/session"
+      ? respond(200, { csrf_token: "csrf" })
+      : new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+  ) as typeof fetch;
+  await render(
+    <>
+      <CustomerAuth mode="link" methods={["email", "google", "sms"]} onAuthenticated={jest.fn()} />
+      <CustomerAuth mode="reauth" methods={["google", "email"]} onAuthenticated={jest.fn()} />
+    </>,
+  );
+  await type("Email to add", "new@example.com");
+  await act(async () => button("Confirm with Google").click());
+  await settle();
+  const buttons = Array.from(container.querySelectorAll<HTMLElement>('[role="button"]'));
+  expect(buttons.length).toBeGreaterThanOrEqual(5);
+  for (const item of buttons) expect(item.getAttribute("aria-disabled")).toBe("true");
+  // A second redirect press in the other form sends nothing.
+  await act(async () => button("Continue with Google").click());
+  await settle();
+  const posts = (globalThis.fetch as jest.Mock).mock.calls.filter(([url]) => String(url) !== "/auth/customer/session");
+  expect(posts.map(([url]) => String(url))).toEqual(["/auth/customer/google/start"]);
+  // The browser leaves: every button stays disabled.
+  await act(async () => {
+    answer({ status: 200, ok: true, json: async () => ({ intent_id: "intent", authorization_url: GOOGLE_URL }) } as Response);
+  });
+  await settle();
+  expect(navigate).toHaveBeenCalledTimes(1);
+  for (const item of container.querySelectorAll<HTMLElement>('[role="button"]')) {
+    expect(item.getAttribute("aria-disabled")).toBe("true");
+  }
+  // The browser restores the page from its back cache: every form is enabled again.
+  await act(async () => restoreFromBackCache());
+  expect(button("Continue with Google").getAttribute("aria-disabled")).toBeNull();
+  expect(button("Confirm with Google").getAttribute("aria-disabled")).toBeNull();
+});
+
+it("enables every form again when a redirect start fails", async () => {
+  fakeApi({ googleUrl: null });
+  await render(
+    <>
+      <CustomerAuth mode="link" methods={["google"]} onAuthenticated={jest.fn()} />
+      <CustomerAuth mode="reauth" methods={["google"]} onAuthenticated={jest.fn()} />
+    </>,
+  );
+  await press("Confirm with Google");
+  expect(alertText()).toBe("Sign-in is unavailable. Try again later.");
+  expect(button("Continue with Google").getAttribute("aria-disabled")).toBeNull();
+  expect(button("Confirm with Google").getAttribute("aria-disabled")).toBeNull();
 });
 
 it("goes straight to Google for sign-in and stays disabled", async () => {
@@ -331,7 +400,19 @@ it.each([
   await press("Continue with email");
   expect(alertText()).toBe(message);
   expect(field("Email sign-in code")).toBeNull();
-  expect(field("Account confirmation code")).toBeNull();
+});
+
+it("says so when the account already has a method of that kind", async () => {
+  globalThis.fetch = jest.fn((url: RequestInfo | URL) =>
+    String(url) === "/auth/customer/session"
+      ? respond(200, { csrf_token: "csrf" })
+      : respond(409, { detail: "method_already_linked" }),
+  ) as typeof fetch;
+  await render(<CustomerAuth mode="link" onAuthenticated={jest.fn()} />);
+  await type("Email to add", "second@example.com");
+  await press("Continue with email");
+  expect(alertText()).toBe("This account already has a sign-in method of this kind.");
+  expect(field("Email sign-in code")).toBeNull();
 });
 
 it("shows fixed text when the customer session is unavailable", async () => {
@@ -368,9 +449,9 @@ it("starts over when its mode changes", async () => {
   await render(<CustomerAuth mode="link" onAuthenticated={jest.fn()} />);
   await type("Email to add", "new@example.com");
   await press("Continue with email");
-  await type("Account confirmation code", "1111");
+  await type("Email sign-in code", "1111");
   await rerender(<CustomerAuth mode="signin" onAuthenticated={jest.fn()} />);
-  expect(field("Account confirmation code")).toBeNull();
+  expect(field("Email sign-in code")).toBeNull();
   expect(field("Email")).not.toBeNull();
 });
 
@@ -379,9 +460,9 @@ it("clears a pending code when it unmounts", async () => {
   await render(<CustomerAuth key="first" mode="link" onAuthenticated={jest.fn()} />);
   await type("Email to add", "new@example.com");
   await press("Continue with email");
-  await type("Account confirmation code", "1111");
+  await type("Email sign-in code", "1111");
   await rerender(<CustomerAuth key="second" mode="link" onAuthenticated={jest.fn()} />);
-  expect(field("Account confirmation code")).toBeNull();
+  expect(field("Email sign-in code")).toBeNull();
   expect(field("Email to add")?.value).toBe("");
 });
 
@@ -409,7 +490,7 @@ it("accepts a new request after a mode change during a Google redirect", async (
   await type("Email to add", "new@example.com");
   await press("Continue with email");
   expect(writes.map((write) => write.path)).toEqual(["/auth/customer/google/start", "/auth/customer/email/start"]);
-  expect(field("Account confirmation code")).not.toBeNull();
+  expect(field("Email sign-in code")).not.toBeNull();
 });
 
 it("can repeat the host session check after a sign-in", async () => {
@@ -448,12 +529,10 @@ it("starts over when the browser restores the page after a Google redirect", asy
   fakeApi();
   await render(<CustomerAuth mode="link" onAuthenticated={jest.fn()} />);
   await press("Continue with Google");
-  await type("Account confirmation code", "11111111");
-  await press("Confirm current account");
   expect(navigate).toHaveBeenCalledWith(GOOGLE_URL);
+  expect(button("Continue with Google").getAttribute("aria-disabled")).toBe("true");
   await act(async () => restoreFromBackCache());
-  // The owner proof is spent: the form returns to its first step, enabled.
-  expect(field("Account confirmation code")).toBeNull();
+  // The started flow is spent: the form returns to its first step, enabled.
   expect(button("Continue with Google").getAttribute("aria-disabled")).toBeNull();
 });
 

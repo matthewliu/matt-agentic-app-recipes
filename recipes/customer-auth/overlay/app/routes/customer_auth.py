@@ -1,10 +1,8 @@
-"""The customer browser session: state, owner confirmation, restore, deletion, sign-out.
+"""The customer browser session: state, restore, deletion, sign-out.
 
 The routes of each sign-in method are in `app/customer_methods/`.
 """
 
-import hmac
-import re
 import secrets
 from typing import Literal
 
@@ -15,10 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import customer
 from app.auth.middleware import base_url
 from app.customer_methods import flow, load
-from app.db.customer_models import CustomerIntent
 from app.db.engine import get_db
 from app.services import customer_deletion
-from app.services.customer_identity import claim_intent
 
 router = APIRouter(prefix="/auth/customer", tags=["customer-auth"], include_in_schema=False)
 for method in load():
@@ -29,34 +25,6 @@ class Deletion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # The customer confirmed on a separate step.
     confirm: Literal[True]
-
-
-@router.post("/link/verify", status_code=204)
-async def link_verify(data: flow.Verify, request: Request, db: AsyncSession = Depends(get_db)):
-    config = customer.runtime(request)
-    customer.check_csrf(request, config.origin)
-    success = False
-    candidate = data.code if re.fullmatch(r"[0-9]{8}", data.code) else "invalid"
-    async with db.begin():
-        pending = await db.get(CustomerIntent, data.intent_id)
-        if pending and pending.purpose == "link":
-            intent = await claim_intent(
-                db, config, data.intent_id, request.session.get(customer.FLOW, ""), pending.kind,
-                max_attempts=4,
-            )
-            if (
-                intent
-                and intent.step_up_verified_at is None
-                and hmac.compare_digest(
-                    intent.step_up_hash or "", config.mac(f"owner:{data.intent_id}:{candidate}")
-                )
-                and await flow.valid_target(request, db, config, intent, require_step_up=False)
-            ):
-                intent.step_up_verified_at = config.now()
-                success = True
-    if not success:
-        raise HTTPException(401, "verification_failed")
-    return flow.private(Response(status_code=204))
 
 
 @router.get("/session")
@@ -86,7 +54,7 @@ async def session(request: Request, response: Response, db: AsyncSession = Depen
 async def delete_account(
     data: Deletion, request: Request, response: Response, db: AsyncSession = Depends(get_db)
 ):
-    """Start account deletion. Needs a fresh sign-in with a method that proves the owner."""
+    """Start account deletion. Needs owner proof: a fresh sign-in with any linked method."""
     config = customer.runtime(request)
     customer.check_csrf(request, config.origin)
     async with db.begin():

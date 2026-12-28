@@ -3,7 +3,8 @@
 * `GET /customer/account`: the linked methods. Browser and phone.
 * `POST /customer/deletion/start` and `/confirm`: deletion in the phone app. The phone
   credential does not say when the person signed in, so the request carries its own
-  owner proof: a code from the account's email, or a new result of the Apple button.
+  owner proof: a code from the account's email, a code by text to the account's phone
+  number, or a new result of the Apple button.
 * `/customer-accounts/*`: for an agent key only. A customer session never gets here.
 """
 
@@ -20,22 +21,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import customer
 from app.auth.middleware import client_ip, validate_token
-from app.customer_methods import apple, flow
+from app.customer_methods import apple, flow, sms
 from app.db.customer_models import CustomerIdentity, CustomerIntent, PersonalAccount
 from app.db.engine import get_db
 from app.services import customer_deletion
 from app.services.customer_identity import (
+    ACTIVE,
     APPLE_ISSUER,
     CODE_TTL,
     EMAIL_ISSUER,
     METHOD_BY_ISSUER,
     PHONE_ISSUER,
     account_for_owner,
+    account_phone,
     allow_attempt,
     claim_intent,
     digest,
     has_owner_proof,
     linked_identities,
+    lock_account,
     masked_email,
     proof_methods,
     verified_contact,
@@ -52,16 +56,21 @@ class LinkedMethod(BaseModel):
 
 class AccountResponse(BaseModel):
     methods: list[LinkedMethod]
-    # Methods that are on, and whose fresh sign-in confirms the owner.
+    # The linked methods that are on. A fresh sign-in with any of them confirms the owner.
     proof_methods: list[str]
     # True while the last sign-in is fresh enough to link a method or delete the account.
     owner_proof: bool
+    # Unix time in seconds when `owner_proof` ends. None while it is false.
+    owner_proof_expires_at: int | None = None
+    # Seconds from the server's clock until `owner_proof` ends, so a client needs no correct
+    # clock. 0 in the last second. None while `owner_proof` is false.
+    owner_proof_seconds_left: int | None = None
     deletion_grace_days: int
 
 
 class DeletionStart(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    method: Literal["email", "apple"]
+    method: Literal["email", "apple", "sms"]
 
 
 class DeletionStarted(BaseModel):
@@ -143,12 +152,14 @@ async def get_account(
         # The phone app can also open the website for a method.
         if config.offers(method) or (in_phone_app and config.offers(method, phone_app=True))
     )
-    proven = False
+    proven, expires_at, seconds_left = False, None, None
     if not in_phone_app and customer.has_session(request):
-        value = await customer.current_account(
-            db, request.session.get(customer.TOKEN, ""), config.now()
-        )
+        now = config.now()
+        value = await customer.current_account(db, request.session.get(customer.TOKEN, ""), now)
         proven = value is not None and await has_owner_proof(db, config, value[1])
+        if proven:
+            expires_at = value[1].authenticated_at + config.fresh_seconds
+            seconds_left = max(0, expires_at - now)
     return AccountResponse(
         methods=[
             LinkedMethod(kind=kind, label=mask(kind, identity))
@@ -157,6 +168,8 @@ async def get_account(
         ],
         proof_methods=usable,
         owner_proof=proven,
+        owner_proof_expires_at=expires_at,
+        owner_proof_seconds_left=seconds_left,
         deletion_grace_days=config.grace_days,
     )
 
@@ -193,8 +206,15 @@ async def start_deletion(
     if data.method not in await proof_methods(db, account_id):
         raise HTTPException(409, "method_not_linked")
     contact = await verified_contact(db, account_id, app_verified=True)
+    number = await account_phone(db, account_id)
     # End the read transaction: the steps below open their own.
     await db.rollback()
+    if data.method == "sms":
+        return DeletionStarted(
+            intent_id=await sms.start_deletion(
+                request, db, config, binding=binding, account_id=account_id, number=number
+            )
+        )
     if data.method == "apple":
         return DeletionStarted(
             **await apple.start_native_intent(
@@ -233,8 +253,23 @@ async def confirm_deletion(
     flow.private(response)
     account, binding = await _phone_account(request, claims, db)
     account_id = account.id
+    # A code came by email or by text, and an Apple result has no code. The intent of the
+    # start says which method. No intent, or an intent of another credential, account,
+    # purpose, or proof type, is a wrong proof in every setup. The claim below checks the
+    # intent again.
+    started = await db.get(CustomerIntent, data.intent_id)
+    kinds = {"email", sms.KIND} if data.code is not None else {"apple"}
+    if (
+        started is None
+        or started.kind not in kinds
+        or started.purpose != "delete"
+        or started.account_id != account_id
+        or started.binding != digest(binding)
+    ):
+        await db.rollback()
+        raise HTTPException(403, "verification_failed")
+    kind = started.kind
     await db.rollback()
-    kind = "email" if data.code is not None else "apple"
     # The start checked this too. The operator can turn the method off after it.
     if not config.offers(kind, phone_app=True):
         raise HTTPException(404, "method_disabled")
@@ -244,11 +279,14 @@ async def confirm_deletion(
             intent is not None and intent.purpose == "delete" and intent.account_id == account_id
         )
         expected = intent.code_hash if proven and kind == "email" else None
+        texted = (intent.phone, intent.provider_ref) if proven and kind == "sms" else (None, None)
     if kind == "email":
         code = data.code if re.fullmatch(r"[0-9]{8}", data.code) else "invalid"
         proven = hmac.compare_digest(
             expected or "0" * 64, _delete_mac(config, data.intent_id, code)
         )
+    elif kind == "sms":
+        proven = await sms.check_code(config, *texted, data.code)
     elif proven:
         if data.identity_token is None:
             raise HTTPException(403, "verification_failed")
@@ -262,10 +300,8 @@ async def confirm_deletion(
     if not proven:
         raise HTTPException(403, "verification_failed")
     async with db.begin():
-        if await flow.consume_intent(db, config, data.intent_id, binding) is None:
-            raise HTTPException(403, "verification_failed")
-        delete_after = await customer_deletion.request_deletion(
-            db, request.app, config, account_id
+        delete_after = await finish_deletion(
+            db, request.app, config, account_id, data.intent_id, binding
         )
     if delete_after is None:
         raise HTTPException(409, "deletion_already_requested")
@@ -275,6 +311,42 @@ async def confirm_deletion(
     return DeletionResponse(
         status="deleted" if done else "pending_deletion", delete_after=delete_after
     )
+
+
+async def finish_deletion(db, app, config, account_id, intent_id, binding) -> int | None:
+    """Use up a checked deletion intent and request the deletion, in the caller's transaction.
+
+    Return the deletion time, or None when the account is gone or no longer active. Raise
+    409 `deletion_already_requested` when a deletion request used up the intent during the
+    wait, also when a restore followed it. Raise 403 `verification_failed` when the intent
+    is expired, or not this account's.
+    The account lock comes first, as the deletion purge does (`_delete_account`), and the
+    intent row comes after it. The lock can wait for a long time, so the intent and its
+    expiry are checked after it.
+    """
+    account = await lock_account(db, account_id)
+    if account is None:
+        return None
+    intent = await flow.consume_intent(db, config, intent_id, binding)
+    if intent is None:
+        # Each deletion request uses up the account's open deletion intents. After a request
+        # and a restore, the account is active again, but this intent stays used up.
+        spent = await db.get(CustomerIntent, intent_id, populate_existing=True)
+        if (
+            spent is not None
+            and spent.consumed
+            and spent.purpose == "delete"
+            and spent.account_id == account_id
+            and spent.binding == digest(binding)
+            and spent.expires_at > config.now()
+        ):
+            raise HTTPException(409, "deletion_already_requested")
+        raise HTTPException(403, "verification_failed")
+    if intent.purpose != "delete" or intent.account_id != account_id:
+        raise HTTPException(403, "verification_failed")
+    if account.status != ACTIVE:
+        return None
+    return await customer_deletion.request_deletion(db, app, config, account_id)
 
 
 # ---------------------------------------------------------------------------

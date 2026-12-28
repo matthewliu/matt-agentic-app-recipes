@@ -43,10 +43,13 @@ from app.services.customer_identity import (
     APPLE_ISSUER,
     CODE_TTL,
     AccountUpgradeRequired,
+    MethodAlreadyLinked,
     MethodProvider,
+    account_phone,
     allow_attempt,
     claim_intent,
     digest,
+    masked_phone,
     normalized_email,
     verified_contact,
 )
@@ -341,7 +344,11 @@ async def apple_form_post(request: Request):
         raise HTTPException(400, "invalid_request") from None
     state, code = form.get("state", [""])[0], form.get("code", [""])[0]
     if not INTENT.fullmatch(state):
-        raise HTTPException(400, "invalid_request")
+        if customer.runtime(request).success_path is None:
+            raise HTTPException(400, "invalid_request")
+        # A browser flow: the GET route has the cookie and shows the page with a message.
+        # It gets no state, so the bad value is never echoed.
+        return flow.private(RedirectResponse(CALLBACK, status_code=303))
     # Without a code, the customer cancelled at Apple. Never echo Apple's error text.
     query = {"state": state, **({"code": code} if CODE.fullmatch(code) else {})}
     return flow.private(RedirectResponse(f"{CALLBACK}?{urlencode(query)}", status_code=303))
@@ -355,16 +362,19 @@ async def apple_callback(request: Request, db: AsyncSession = Depends(get_db)):
     code = request.query_params.get("code", "")
     binding = request.session.get(customer.FLOW, "")
     if not INTENT.fullmatch(intent_id):
-        raise HTTPException(401, "verification_failed")
+        return await flow.refuse_callback(request, db, config, KIND, intent_id, "bad_state")
     if not CODE.fullmatch(code):
-        if config.success_path is None:
-            raise HTTPException(401, "verification_failed")
-        return flow.private(RedirectResponse("/login?error=login_failed", status_code=303))
+        # The customer cancelled at Apple.
+        return await flow.refuse_callback(request, db, config, KIND, intent_id, "cancelled")
     async with db.begin():
         intent = await claim_intent(db, config, intent_id, binding, KIND)
         valid = intent is not None and await flow.valid_target(request, db, config, intent)
+        purpose = intent.purpose if intent is not None else None
     if not valid:
-        raise HTTPException(401, "verification_failed")
+        return await flow.refuse_callback(
+            request, db, config, KIND, intent_id, "intent_refused", purpose=purpose,
+            claimed=purpose is not None,
+        )
     try:
         proof = await config.apple.exchange(
             code,
@@ -374,23 +384,41 @@ async def apple_callback(request: Request, db: AsyncSession = Depends(get_db)):
         )
         if not config.permits_apple(proof.subject):
             raise ValueError("principal refused")
-    except Exception:  # noqa: BLE001 -- do not return provider details
-        raise HTTPException(401, "verification_failed") from None
-    done, purpose = None, None
+    except Exception as error:  # noqa: BLE001 -- do not return provider details
+        # The error type only: provider text can hold personal data.
+        return await flow.refuse_callback(
+            request, db, config, KIND, intent_id, "proof_refused", purpose=purpose,
+            error=type(error).__name__,
+        )
+    done = None
     try:
         async with db.begin():
             intent = await flow.consume_intent(db, config, intent_id, binding)
             if intent and await flow.valid_target(request, db, config, intent):
-                purpose = intent.purpose
                 done = await _finish(
                     db, config, intent, proof, old_token=request.session.get(customer.TOKEN)
                 )
     except IntegrityError:
         done = None  # A concurrent identity claim never merges accounts.
     except AccountUpgradeRequired:
-        customer.upgrade_required()
+        # The transaction rolled back: no session, cookie, or identity change.
+        if config.success_path is None:
+            customer.upgrade_required()
+        return await flow.refuse_callback(
+            request, db, config, KIND, intent_id, "upgrade_required", purpose=purpose
+        )
+    except MethodAlreadyLinked:
+        # Another link of Apple to this account finished first. The transaction rolled
+        # back, so use up the intent here.
+        await flow.spend_intent(db, intent_id)
+        return await flow.refuse_callback(
+            request, db, config, KIND, intent_id, "method_already_linked", purpose=purpose,
+            json_error=(409, "method_already_linked"),
+        )
     if done is None:
-        raise HTTPException(401, "verification_failed")
+        return await flow.refuse_callback(
+            request, db, config, KIND, intent_id, "finish_refused", purpose=purpose
+        )
     return await flow.respond_to_redirect(request, config, intent_id, done, purpose, KIND)
 
 
@@ -473,10 +501,26 @@ async def native_proof(config, intent_id: str, identity_token: str) -> AppleProo
     return proof
 
 
-async def _phone_code(db, challenge: str, owner_id: str, email: str) -> dict:
+async def _phone_label(db, account_id: str) -> str | None:
+    """What the phone session shows in place of an email, as for a text-code sign-in.
+
+    An account from a text-code sign-up can have Apple with no email. It gets the masked
+    number. This is a display label, not an address to send to.
+    """
+    email = await verified_contact(db, account_id)
+    if email:
+        return email
+    phone = await account_phone(db, account_id)
+    return masked_phone(phone) if phone else None
+
+
+async def _phone_code(db, challenge: str, owner_id: str, email: str | None) -> dict:
     """A one-time code for Bootstrap's `POST /auth/mobile/token`."""
     from app.auth import mobile
 
+    if not email:
+        # Bootstrap needs a label for the session. An account with none cannot sign in here.
+        raise HTTPException(401, "verification_failed")
     code = await mobile.issue_code(
         db, challenge=challenge, actor=owner_id, email=email,
         subject_kind=mobile.SUBJECT_CUSTOMER,
@@ -527,7 +571,7 @@ async def native_finish(
                 if done is not None and done.restore_until is None:
                     # The phone gets Bootstrap's credential, not a browser session.
                     await customer.revoke_session(db, done.token)
-                    email = email or await verified_contact(db, done.account_id)
+                    email = email or await _phone_label(db, done.account_id)
     except IntegrityError:
         done = None
     except AccountUpgradeRequired:
@@ -564,6 +608,9 @@ async def native_restore(
         # The phone gets Bootstrap's credential, not a browser session.
         await customer.revoke_session(db, token)
         owner_id = account.owner_id
-        email = await verified_contact(db, account.id)
+        email = await _phone_label(db, account.id)
+        if not email:
+            # Refuse before the commit, so the account stays as it was.
+            raise HTTPException(401, "verification_failed")
     flow.private(response)
     return await _phone_code(db, data.code_challenge, owner_id, email)

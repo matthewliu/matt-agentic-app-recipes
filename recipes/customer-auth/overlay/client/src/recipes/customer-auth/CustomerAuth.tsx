@@ -29,7 +29,7 @@ type GrantSession = Session & { signInWithGrant?: (grant: Grant, next?: string) 
 
 export function CustomerAuth({ mode = "signin", next, methods = METHODS }: CustomerAuthProps) {
   if (mode === "link") {
-    return <Text variant="muted">To add a sign-in method, open this app's website and go to Account.</Text>;
+    return <Text variant="muted">To add a sign-in method, open this app&apos;s website and go to Account.</Text>;
   }
   if (mode !== "signin" || Platform.OS !== "ios" || !APPLE_ON_IOS || !methods.includes("apple")) return null;
   return <AppleSignIn next={next} />;

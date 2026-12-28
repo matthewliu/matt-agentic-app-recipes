@@ -47,8 +47,12 @@ class CustomerIntent(Base):
     purpose: Mapped[str] = mapped_column(String(16))
     binding: Mapped[str] = mapped_column(String(64))
     email: Mapped[str | None] = mapped_column(String(320))
+    # Unused since 0.9.0-pilot, which removed the emailed owner code. Kept so that the
+    # update needs no schema change.
     step_up_hash: Mapped[str | None] = mapped_column(String(64))
     step_up_contact: Mapped[str | None] = mapped_column(String(320))
+    # The time of the owner proof of a link. The link must finish within the owner-proof window
+    # from this time. The intent itself expires ten minutes after its start.
     step_up_verified_at: Mapped[int | None] = mapped_column(BigInteger)
     code_hash: Mapped[str | None] = mapped_column(String(64))
     account_id: Mapped[str | None] = mapped_column(ForeignKey("recipe_customer_accounts.id"))
